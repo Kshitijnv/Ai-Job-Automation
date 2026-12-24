@@ -7,16 +7,16 @@ async function runTests() {
   // Test 1: Classify terminal messages including "Thank you for showing interest..."
   {
     const msg1 = "Thank you for showing interest. Kindly answer all the recruiter's questions to successfully apply for the job.";
-    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg1), "TERMINAL");
+    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg1), "COMPLETION_MESSAGE");
 
     const msg2 = "Thank you for your responses.";
-    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg2), "TERMINAL");
+    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg2), "COMPLETION_MESSAGE");
 
     const msg3 = "Your responses have been submitted.";
-    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg3), "TERMINAL");
+    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg3), "COMPLETION_MESSAGE");
 
     const msg4 = "How many years of experience do you have in Angular?";
-    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg4), "QUESTION");
+    assert.strictEqual(naukriAgent.classifyNaukriChatbotMessage(msg4), "USER_QUESTION");
 
     console.log("✓ Test 1 Passed: Terminal chatbot messages classified accurately.");
   }
@@ -122,7 +122,7 @@ async function runTests() {
       }
     };
 
-    const history = { jobs: {} };
+    const history = { jobs: {}, noSave: true };
     const job = { jobId: "job-stable-1", title: "Senior Engineer", url: "https://www.naukri.com/job-stable-1" };
 
     const result = await naukriAgent.finalizeJob(
@@ -179,7 +179,7 @@ async function runTests() {
       goto: async () => {}
     };
 
-    const history = { jobs: {} };
+    const history = { jobs: {}, noSave: true };
     const job = { jobId: "job-unverified-2", title: "QA Engineer", url: "https://www.naukri.com/job-unverified-2" };
 
     const result = await naukriAgent.finalizeJob(

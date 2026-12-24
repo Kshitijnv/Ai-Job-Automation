@@ -186,22 +186,23 @@ function findMatchingOption(candidate, availableOptions = []) {
   if (!targetNorm && typeof candidate !== "number") return null;
 
   // Exact normalized match
-  const exact = normList.find(opt => opt.normalized === targetNorm);
-  if (exact) return exact;
+  const exact = normList.filter(opt => opt.normalized === targetNorm);
+  if (exact.length === 1) return exact[0];
+  if (exact.length > 1) return null;
 
   // Boolean true / false conversion
   if (candidate === true || targetNorm === "true" || targetNorm === "yes") {
-    const yesMatch = normList.find(opt => opt.normalized === "yes" || opt.normalized === "true" || opt.normalized.startsWith("yes"));
-    if (yesMatch) return yesMatch;
+    const matches = normList.filter(opt => opt.normalized === "yes" || opt.normalized === "true");
+    if (matches.length === 1) return matches[0];
   }
   if (candidate === false || targetNorm === "false" || targetNorm === "no") {
-    const noMatch = normList.find(opt => opt.normalized === "no" || opt.normalized === "false" || opt.normalized.startsWith("no"));
-    if (noMatch) return noMatch;
+    const matches = normList.filter(opt => opt.normalized === "no" || opt.normalized === "false");
+    if (matches.length === 1) return matches[0];
   }
 
   // Substring or zero-experience equivalents
   if (candidate === 0 || targetNorm === "no" || targetNorm === "none" || targetNorm === "no experience" || targetNorm === "0" || targetNorm === "false" || targetNorm === "na" || targetNorm === "not applicable" || targetNorm === "0 years") {
-    const zeroMatch = normList.find(opt =>
+    const zeroMatches = normList.filter(opt =>
       opt.normalized === "0" ||
       opt.normalized === "no" ||
       opt.normalized === "false" ||
@@ -217,7 +218,7 @@ function findMatchingOption(candidate, availableOptions = []) {
       opt.normalized === "na" ||
       opt.normalized === "not applicable"
     );
-    if (zeroMatch) return zeroMatch;
+    if (zeroMatches.length === 1) return zeroMatches[0];
   }
 
   // Numeric range matching (e.g. candidate 3 -> "1-3 years" or "3 to 5 years" or "1 to 5 yrs")
@@ -233,18 +234,13 @@ function findMatchingOption(candidate, availableOptions = []) {
 
     if (rangeMatches.length === 1) return rangeMatches[0];
     if (rangeMatches.length > 1) {
-      // Pick the most specific range or first match
-      return rangeMatches[0];
+      return null;
     }
   }
 
   // Location equivalence matching
-  const locMatch = normList.find(opt => areLocationsMatching(candidate, opt.label));
-  if (locMatch) return locMatch;
-
-  // Prefix or contains match
-  const partial = normList.find(opt => opt.normalized.includes(targetNorm) || targetNorm.includes(opt.normalized));
-  if (partial) return partial;
+  const locationMatches = normList.filter(opt => areLocationsMatching(candidate, opt.label));
+  if (locationMatches.length === 1) return locationMatches[0];
 
   return null;
 }
@@ -311,7 +307,7 @@ function validateAnswerAgainstControl(rawAnswer, controlType = "text", available
       }
     }
 
-    if (!isPreferenceList && unmatchedItems.length > 0) {
+    if (unmatchedItems.length > 0) {
       return {
         valid: false,
         reason: `Answer contains invalid option(s) not present in form: [${unmatchedItems.join(", ")}]. Available options: [${optionsList.map(o => o.label).join(", ")}]`
@@ -383,6 +379,7 @@ function resolveDeterministicAnswer(question, applicationConfig = {}, profile = 
       return { resolved: true, answer: semantic.answer, semantic, source: "deterministic" };
     }
   }
+  if (semantic?.status === "NEEDS_USER_INPUT") return { resolved: false, semantic, reason: semantic.reason };
 
   const canonical = questionMapper.canonicalQuestion(text, { experienceYearsRule: true });
   if (canonical) {
@@ -455,6 +452,7 @@ async function resolveQuestion({
   fetchImpl,
   skipDeterministic = false
 } = {}) {
+  const text = String(question || "").replace(/\s+/g, " ").trim();
   const context = getUserContext();
   const activeAppConfig = applicationConfig || context.applicationConfig;
   const activeProfile = profile || {};
@@ -466,6 +464,13 @@ async function resolveQuestion({
   // Step 1: Deterministic resolution first (if not explicitly skipped)
   if (!skipDeterministic) {
     const deterministic = resolveDeterministicAnswer(question, activeAppConfig, activeProfile);
+    if (deterministic.semantic?.status === "NEEDS_USER_INPUT" && deterministic.semantic.canonicalCategory) {
+      return {
+        status: "NEEDS_USER_INPUT",
+        reason: deterministic.semantic.reason || "The configured value for this question is not verified.",
+        reasonCode: deterministic.semantic.reasonCode || "MISSING_OR_AMBIGUOUS_CONFIGURATION"
+      };
+    }
     if (deterministic.resolved && deterministic.answer !== undefined && deterministic.answer !== null && deterministic.answer !== "") {
       const validation = validateAnswerAgainstControl(deterministic.answer, controlType, options, { isPreferenceList: Array.isArray(deterministic.answer) });
       if (validation.valid) {
@@ -480,7 +485,25 @@ async function resolveQuestion({
     }
   }
 
-  // Step 2: Qwen LLM Fallback (Single question invocation)
+  const experienceClassification = questionMapper.experienceQuestion(text);
+  if (/\byears?\b/i.test(text) && experienceClassification?.type === "skill") {
+    const skills = questionMapper.extractAndNormalizeSkills(experienceClassification.subject);
+    const configured = skills.length > 0 && skills.every(skill => questionMapper.lookupTechnologyExperience(skill, activeAppConfig).found);
+    if (!configured) {
+      return {
+        status: "NEEDS_USER_INPUT",
+        reason: "Technology-specific experience is not explicitly configured; skills, resume mentions, and total experience are not substitutes."
+      };
+    }
+  }
+
+  // Qwen may classify for a configured technology answer upstream, but it may
+  // never supply an application answer from its own free-form suggestion.
+  const sensitive = questionMapper.sensitiveField(text);
+  if (sensitive) {
+    return { status: "NEEDS_USER_INPUT", reason: "Sensitive personal information cannot be inferred by the language model.", reasonCode: "UNVERIFIED_PERSONAL_DECLARATION" };
+  }
+  // Step 2: Qwen may provide diagnostic suggestions, but they are never eligible to fill controls.
   if (!activeLlmConfig.enabled) {
     return {
       status: "NEEDS_USER_INPUT",
@@ -535,18 +558,17 @@ async function resolveQuestion({
   if (!validation.valid) {
     return {
       status: "NEEDS_USER_INPUT",
-      reason: validation.reason || `LLM answer "${rawAnswer}" is invalid for ${controlType} control.`,
-      rawLlmResponse: llmResponse
+      reason: "The language model suggestion did not match the available control options.",
+      reasonCode: "LLM_SUGGESTION_REQUIRES_VERIFICATION"
     };
   }
 
   return {
-    status: "RESOLVED",
-    source: "llm",
-    answer: validation.answer,
-    confidence,
-    rawLlmResponse: llmResponse,
-    validation
+    status: "NEEDS_USER_INPUT",
+    reason: "The language model suggested an answer, but only a verified configured answer can be applied.",
+    reasonCode: "LLM_SUGGESTION_REQUIRES_VERIFICATION",
+    suggestionValidated: validation.valid,
+    confidence
   };
 }
 

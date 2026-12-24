@@ -56,6 +56,28 @@ function emptyQueue() {
   return { generatedAt: null, questions: {}, blocked: [] };
 }
 
+function cleanOptions(options) {
+  if (!Array.isArray(options)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of options) {
+    const label = questionMapper.redactSensitiveText(String(typeof item === "string" ? item : item?.label || "").replace(/\s+/g, " ").trim());
+    if (!label) continue;
+    const norm = label.toLowerCase();
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(label);
+  }
+  return out;
+}
+
+function mergeFieldMeta(target, meta = {}) {
+  const mergedOptions = cleanOptions([...(target.options || []), ...(meta.options || [])]);
+  if (mergedOptions.length) target.options = mergedOptions;
+  if (meta.controlType && !target.controlType) target.controlType = String(meta.controlType);
+  if (meta.multiSelect) target.multiSelect = true;
+}
+
 function mergeQueueEntry(target, incoming) {
   if (!target.answer && incoming.answer) target.answer = incoming.answer;
   target.jobIds = [...new Set([...(target.jobIds || []), ...(incoming.jobIds || [])].map(String))];
@@ -68,6 +90,7 @@ function mergeQueueEntry(target, incoming) {
   }
   target.jobs = target.jobIds.length;
   if (!target.company && incoming.company) target.company = incoming.company;
+  mergeFieldMeta(target, incoming);
   return target;
 }
 
@@ -123,7 +146,7 @@ function findEntryKey(questions, groupKey) {
   return Object.keys(questions).find(key => questions[key].groupKey === groupKey);
 }
 
-function ensureQueueEntry(queue, question, application) {
+function ensureQueueEntry(queue, question, application, fieldMeta = {}) {
   if (questionMapper.sensitiveField(question)) return null;
   const groupKey = makeGroupKey(question, application.company);
   if (!groupKey) return null;
@@ -144,6 +167,7 @@ function ensureQueueEntry(queue, question, application) {
     };
   }
   const entry = queue.questions[key];
+  mergeFieldMeta(entry, fieldMeta);
   const jobId = String(application.jobId);
   entry.appliedJobIds = entry.appliedJobIds.filter(appliedJobId => appliedJobId !== jobId);
   if (!entry.jobIds.includes(jobId)) entry.jobIds.push(jobId);
@@ -192,11 +216,16 @@ function updateFromFormResults(results, appliedAnswers = [], filePath = DEFAULT_
       queue.blocked.push({
         ...application,
         reason: questionMapper.redactSensitiveText(result.blockedReason),
+        ...(result.safetyDiagnostic ? { safetyDiagnostic: {
+          reasonCode: String(result.safetyDiagnostic.reasonCode || "UNVERIFIED_ANSWER"),
+          canonicalCategory: result.safetyDiagnostic.canonicalCategory ? String(result.safetyDiagnostic.canonicalCategory) : null,
+          resolutionSource: result.safetyDiagnostic.resolutionSource ? String(result.safetyDiagnostic.resolutionSource) : null
+        } } : {}),
         checkedAt: new Date().toISOString()
       });
     }
     for (const field of result.humanRequiredFields || []) {
-      ensureQueueEntry(queue, field.label, application);
+      ensureQueueEntry(queue, field.label, application, field);
     }
   }
 

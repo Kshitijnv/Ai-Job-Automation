@@ -1,0 +1,25 @@
+{
+  "version": "1.0",
+  "keywords": [
+    "Software Engineer",
+    "Software Developer",
+    ".NET Full Stack Developer",
+    ".NET Developer",
+    "Full Stack Developer"
+  ],
+  "experienceYears": 3,
+  "freshnessDays": 7,
+  "maxPagesPerKeyword": 3,
+  "limit": 25,
+  "locationIncludes": [],
+  "titleExcludeKeywords": [
+    "intern",
+    "trainee",
+    "manager"
+  ],
+  "companyExcludeKeywords": [],
+  "saveExternalJobs": true,
+  "routeDetectionTimeoutMs": 10000,
+  "delayBetweenJobsMs": 2000,
+  "stopAfterApplyRejections": 2
+}

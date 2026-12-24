@@ -7,6 +7,14 @@ const questionMapper = require("../shared/question-mapper");
 const semanticResolver = require("../lib/semantic-resolver");
 const reviewQueue = require("../lib/review-queue");
 const questionResolver = require("../lib/llm/question-resolver");
+const { HybridResolver, defaultResolver: hybridResolver } = require("../lib/llm/hybrid-resolver");
+const {
+  DAILY_LIMIT_STATUS,
+  watchApplyApi,
+  detectApplyRejection,
+  createApplyLimitTracker,
+  printDailyLimitBanner
+} = require("./apply-limit");
 
 const ROOT = path.resolve(__dirname, "..", "..");
 const OUTPUT = path.join(ROOT, "output");
@@ -15,7 +23,7 @@ const CONFIG_FILE = path.join(ROOT, "config", "application.json");
 const PROFILE_FILE = path.join(ROOT, "config", "profile.json");
 const BROWSER_CONFIG_FILE = path.join(ROOT, "config", "browser.json");
 
-const SECTION_ORDER = ["Applies", "Profile", "Preferences", "You might like"];
+const SECTION_ORDER = ["Applies", "Handpicked for you", "Profile", "Preferences", "You might like"];
 const DEFAULT_URL = "https://www.naukri.com/";
 const JOBS_FALLBACK_URL = "https://www.naukri.com/mnjuser/recommendedjobs";
 const MAX_CHATBOT_QUESTIONS = 20;
@@ -50,6 +58,7 @@ function loadHistory() {
 }
 
 function saveHistory(history) {
+  if (!history || history.noSave) return;
   fs.mkdirSync(OUTPUT, { recursive: true });
   const tempPath = `${HISTORY_FILE}.tmp`;
   const payload = { generatedAt: new Date().toISOString(), jobs: history.jobs };
@@ -154,6 +163,126 @@ function buildHistorySummary(history) {
   return counters;
 }
 
+class NaukriTabManager {
+  constructor(browserContext, existingPages = []) {
+    this.browserContext = browserContext;
+    this.initialUserTabs = new Set(existingPages || []);
+    this.mainPage = null;
+    this.jobPage = null;
+    this.reusableJobTabsCreated = 0;
+    this.unexpectedPopupsDetected = 0;
+    this.automationPopupsClosed = 0;
+    this.automationPages = new Set();
+    this._creatingJobPage = false;
+    this._pageListener = null;
+    this._setupListener();
+  }
+
+  _setupListener() {
+    if (!this.browserContext || typeof this.browserContext.on !== "function") return;
+    this._pageListener = (newPage) => {
+      if (this._creatingJobPage) {
+        this.jobPage = newPage;
+        this.automationPages.add(newPage);
+        return;
+      }
+      if (newPage === this.mainPage || newPage === this.jobPage) return;
+      if (this.initialUserTabs.has(newPage)) return;
+      if (this.automationPages.has(newPage)) return;
+
+      this.unexpectedPopupsDetected += 1;
+      this.automationPages.add(newPage);
+      console.log("[Tabs] Unexpected popup detected");
+    };
+    this.browserContext.on("page", this._pageListener);
+  }
+
+  detachListener() {
+    if (this._pageListener && this.browserContext && typeof this.browserContext.off === "function") {
+      this.browserContext.off("page", this._pageListener);
+    }
+  }
+
+  setMainPage(page) {
+    if (!this.mainPage && this.automationPages.has(page) && this.unexpectedPopupsDetected > 0) {
+      this.unexpectedPopupsDetected -= 1;
+    }
+    this.mainPage = page;
+    this.automationPages.add(page);
+    console.log("[Tabs] Main discovery tab initialized");
+  }
+
+  async getOrCreateJobPage() {
+    if (this.jobPage && !this.jobPage.isClosed()) {
+      console.log("[Tabs] Reusing job tab");
+      return this.jobPage;
+    }
+    this._creatingJobPage = true;
+    try {
+      try {
+        this.jobPage = await this.browserContext.newPage();
+      } catch (err) {
+        if (typeof this.browserContext.browser === "function" && this.browserContext.browser()) {
+          this.jobPage = await this.browserContext.browser().newPage();
+        } else {
+          throw err;
+        }
+      }
+    } finally {
+      this._creatingJobPage = false;
+    }
+    this.reusableJobTabsCreated += 1;
+    this.automationPages.add(this.jobPage);
+    console.log("[Tabs] Reusable job tab created");
+    return this.jobPage;
+  }
+
+  async closePopup(popupPage) {
+    if (!popupPage || popupPage.isClosed()) return;
+    if (popupPage === this.mainPage || popupPage === this.jobPage) return;
+    if (this.initialUserTabs.has(popupPage)) return;
+    try {
+      await popupPage.close();
+      this.automationPopupsClosed += 1;
+      console.log("[Tabs] Automation-owned popup closed");
+    } catch {}
+  }
+
+  async cleanupPopups() {
+    if (!this.browserContext || typeof this.browserContext.pages !== "function") return;
+    const currentPages = this.browserContext.pages();
+    for (const page of currentPages) {
+      if (page === this.mainPage || page === this.jobPage) continue;
+      if (this.initialUserTabs.has(page)) continue;
+      if (!page.isClosed()) {
+        try {
+          await page.close();
+          this.automationPopupsClosed += 1;
+          console.log("[Tabs] Automation-owned popup closed");
+        } catch {}
+      }
+    }
+  }
+
+  getOrphanedAutomationTabsCount() {
+    if (!this.browserContext || typeof this.browserContext.pages !== "function") return 0;
+    const currentPages = this.browserContext.pages();
+    return currentPages.filter(p => !this.initialUserTabs.has(p) && p !== this.mainPage && p !== this.jobPage && !p.isClosed()).length;
+  }
+
+  formatTabSummary() {
+    return [
+      "Tab Management Summary",
+      "----------------------",
+      `Reusable job tabs created: ${this.reusableJobTabsCreated}`,
+      `Unexpected popups detected: ${this.unexpectedPopupsDetected}`,
+      `Automation-owned popups closed: ${this.automationPopupsClosed}`,
+      `Orphaned automation tabs: ${this.getOrphanedAutomationTabsCount()}`
+    ].join("\n");
+  }
+}
+
+
 function noteHistory(history, job, status, section, extra = {}) {
   const jobId = String(job.jobId || job.id || "").trim();
   if (!jobId) return;
@@ -189,6 +318,9 @@ function normalizeSectionName(value = "") {
   const lowered = withoutDynamicCount.toLowerCase();
   const canonical = SECTION_ORDER.find(section => section.toLowerCase() === lowered);
   if (canonical) return canonical;
+  if (lowered === "handpicked" || lowered === "handpicked for you" || lowered.startsWith("handpicked")) {
+    return "Handpicked for you";
+  }
   return withoutDynamicCount || plain;
 }
 
@@ -204,6 +336,8 @@ function textOf(value) {
 function getFlag(name) {
   return process.argv.includes(`--${name}`) || process.argv.includes(`--${name}=true`);
 }
+
+const PROCESS_CAP_MULTIPLIER = 3;
 
 function getLimit() {
   const flagIndex = process.argv.indexOf("--limit");
@@ -323,6 +457,7 @@ async function getActiveSectionName(page) {
     const sectionName = value => {
       const label = String(value || "").replace(/\s+/g, " ").trim().replace(/\s*\(\s*\d+\s*\)\s*$/, "").trim().toLowerCase();
       if (label.includes("applies")) return "Applies";
+      if (label.includes("handpicked")) return "Handpicked for you";
       if (label.includes("profile")) return "Profile";
       if (label.includes("preferences")) return "Preferences";
       if (label.includes("you might like") || label.includes("might like")) return "You might like";
@@ -436,12 +571,20 @@ function isTerminalHistoryStatus(status) {
   return ["APPLIED", "SKIPPED_EXTERNAL", "SKIPPED_NO_CHECKBOX"].includes(String(status || "").toUpperCase());
 }
 
-function isJobPermanentlyExcludedByHistory(history, jobId) {
+function isJobPermanentlyExcludedByHistory(history, jobId, job = null) {
   const id = normalizeJobId(jobId);
   if (!id || !history || !history.jobs) return false;
   const existing = history.jobs[id];
   if (!existing || typeof existing !== "object") return false;
-  return isTerminalHistoryStatus(existing.status);
+  const status = String(existing.status || "").toUpperCase();
+  if (status === "APPLIED" || status === "SKIPPED_EXTERNAL") return true;
+  if (status === "SKIPPED_NO_CHECKBOX") {
+    if (job && job.hasSelectableCheckbox) {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 function isNaukriHostname(url) {
@@ -563,7 +706,7 @@ async function resolveNaukriAnswer(question, applicationConfig, profile, semanti
   return result.answer;
 }
 
-function classifyNaukriChatbotMessage(message) {
+function classifyNaukriChatbotMessage(message, context = {}) {
   const normalized = String(message || "").replace(/\s+/g, " ").trim().toLowerCase();
   if (!normalized) return "AMBIGUOUS";
 
@@ -571,7 +714,7 @@ function classifyNaukriChatbotMessage(message) {
   const cleanNormalized = normalized.replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
   if (!/[?？]/u.test(normalized)) {
     if (TERMINAL_CHATBOT_MESSAGES.has(terminalCandidate) || TERMINAL_CHATBOT_MESSAGES.has(cleanNormalized)) {
-      return "TERMINAL";
+      return "COMPLETION_MESSAGE";
     }
     if (cleanNormalized.startsWith("thank you for your response")
         || cleanNormalized.startsWith("thank you for your responses")
@@ -580,19 +723,30 @@ function classifyNaukriChatbotMessage(message) {
         || cleanNormalized.startsWith("we have received your response")
         || cleanNormalized.startsWith("we have received your responses")
         || cleanNormalized.startsWith("thank you for showing interest")) {
-      return "TERMINAL";
+      return "COMPLETION_MESSAGE";
     }
+    if (/^thank you for answering (?:the )?questions?\.?$/.test(normalized)) return "COMPLETION_MESSAGE";
   }
 
+  if (/^select all that apply\.?$/i.test(normalized)) return "INFORMATIONAL_TEXT";
   if (/[?？]/u.test(normalized)
       || /^(?:how many|how much|what|when|where|who|why|which|do|does|did|are|is|can|could|will|would|have|has|should)\b/.test(normalized)
       || /^notice period\s*\(/.test(normalized)
-      || /^(?:please\s+)?(?:mention|provide|enter|select|specify|state|confirm)\b/.test(normalized)
-      || /^(?:notice period|last working day|lwd|current location)\b/.test(normalized)) {
-    return "QUESTION";
+      || /^(?:(?:please|kindly)\s+)?(?:mention|provide|enter|specify|state|confirm|select|choose|pick|share)\b/.test(normalized)
+      || /^(?:notice period|last working day|lwd|current location|preferred location)\b/.test(normalized)) {
+    return "USER_QUESTION";
   }
-
-  return "AMBIGUOUS";
+  if (/^(?:good\s+)?[a-z][a-z ]{2,50}\s+skills?\.?$/i.test(normalized)
+      || /^(?:once offer released|thank you for answering the questions)\.?$/i.test(normalized)) {
+    return /once offer released/i.test(normalized) ? "AMBIGUOUS" : "INFORMATIONAL_TEXT";
+  }
+  if (context.hasAnswerControl && /\bquestion\.?$/.test(normalized)) return "USER_QUESTION";
+  // Short field labels such as “Years of experience with .NET” are prompts only
+  // when the same message container actually has an answer control.
+  if (context.hasAnswerControl && /\byears? of experience\b/i.test(normalized)) return "USER_QUESTION";
+  return /\b(?:years? of experience|have you|are you|do you|can you|would you|willing to)\b/i.test(normalized)
+    ? "USER_QUESTION"
+    : "INFORMATIONAL_TEXT";
 }
 
 function numericExperienceValue(value) {
@@ -642,18 +796,15 @@ function findUniqueNumericRangeOption(value, options) {
 
 function isLocationMatched(optionLabel, canonicalLocations = []) {
   const normLabel = normalizeOptionText(optionLabel).replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
+  const aliases = new Map([
+    ["bangalore", "bengaluru"], ["bengaluru", "bengaluru"],
+    ["gurgaon", "gurugram"], ["gurugram", "gurugram"],
+    ["delhi", "delhi ncr"], ["ncr", "delhi ncr"], ["delhi ncr", "delhi ncr"]
+  ]);
+  const canonicalize = value => aliases.get(value) || value;
   return canonicalLocations.some(location => {
     const normLoc = normalizeOptionText(location).replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
-    if (normLabel === normLoc) return true;
-    if (normLoc.includes("remote") && normLabel.includes("remote")) return true;
-    if (normLoc.includes("gurugram") && (normLabel.includes("gurugram") || normLabel.includes("gurgaon"))) return true;
-    if (normLoc.includes("noida") && normLabel.includes("noida")) return true;
-    if ((normLoc.includes("delhi") || normLoc.includes("ncr")) && (normLabel.includes("delhi") || normLabel.includes("ncr"))) return true;
-    if (normLoc.includes("pune") && normLabel.includes("pune")) return true;
-    if (normLoc.includes("mumbai") && normLabel.includes("mumbai")) return true;
-    if (normLoc.includes("bangalore") && (normLabel.includes("bangalore") || normLabel.includes("bengaluru"))) return true;
-    if (normLoc.includes("hyderabad") && normLabel.includes("hyderabad")) return true;
-    return false;
+    return canonicalize(normLabel) === canonicalize(normLoc);
   });
 }
 
@@ -674,6 +825,8 @@ function findPriorityRelocationOption(configuredLocations = [], options = []) {
 
 async function selectMultipleCheckboxLocations(group, canonicalLocations = []) {
   const { checkboxes, options } = await readExperienceRangeOptions(group);
+  const matches = resolveMultiSelectTargets(canonicalLocations, options, (label, target) => isLocationMatched(label, [target]));
+  if (!matches.ok) return { selected: false, reason: matches.reason, unmatched: matches.unmatched || [] };
   const labels = group.locator("label");
   const clickVisibleLabel = async (option, desiredChecked) => {
     if (!option.labelVisible || option.labelIndex < 0) return { clicked: false, unsupported: true };
@@ -693,12 +846,11 @@ async function selectMultipleCheckboxLocations(group, canonicalLocations = []) {
     }
   };
 
-  const selectedLabels = [];
+  const selectedLabels = options.filter(option => matches.indices.has(option.index) || option.checked).map(option => option.label);
   for (const option of options) {
-    const shouldBeChecked = isLocationMatched(option.label, canonicalLocations);
-    if (shouldBeChecked) selectedLabels.push(option.label);
-    if (option.checked !== shouldBeChecked) {
-      const result = await clickVisibleLabel(option, shouldBeChecked);
+    const shouldBeChecked = matches.indices.has(option.index) || option.checked;
+    if (!option.checked && shouldBeChecked) {
+      const result = await clickVisibleLabel(option, true);
       if (!result.clicked) {
         return { selected: false, interactionFailed: Boolean(result.interactionFailed), reason: result.reason || `Checkbox for '${option.label}' could not be toggled.` };
       }
@@ -706,10 +858,9 @@ async function selectMultipleCheckboxLocations(group, canonicalLocations = []) {
   }
 
   for (const option of options) {
-    const shouldBeChecked = isLocationMatched(option.label, canonicalLocations);
     const actualChecked = await checkboxes.nth(option.index).evaluate(element => Boolean(element.checked));
-    if (actualChecked !== shouldBeChecked) {
-      return { selected: false, reason: `Checkbox state verification failed for option '${option.label}'. Expected: ${shouldBeChecked}, Actual: ${actualChecked}` };
+    if ((matches.indices.has(option.index) || option.checked) && !actualChecked) {
+      return { selected: false, reason: `Checkbox state verification failed for configured option '${option.label}'.` };
     }
   }
 
@@ -718,8 +869,9 @@ async function selectMultipleCheckboxLocations(group, canonicalLocations = []) {
 
 async function selectMultipleCheckboxOptions(group, targetLabels = []) {
   const { checkboxes, options } = await readExperienceRangeOptions(group);
+  const matches = resolveMultiSelectTargets(targetLabels, options, (option, requested) => normalizeOptionText(option) === normalizeOptionText(requested));
+  if (!matches.ok) return { selected: false, reason: matches.reason, unmatched: matches.unmatched || [] };
   const labels = group.locator("label");
-  const normTargets = new Set(targetLabels.map(l => normalizeOptionText(l)));
 
   const clickVisibleLabel = async (option, desiredChecked) => {
     if (!option.labelVisible || option.labelIndex < 0) return { clicked: false, unsupported: true };
@@ -739,12 +891,10 @@ async function selectMultipleCheckboxOptions(group, targetLabels = []) {
     }
   };
 
-  const selectedLabels = [];
+  const selectedLabels = options.filter(option => matches.indices.has(option.index) || option.checked).map(option => option.label);
   for (const option of options) {
-    const shouldBeChecked = normTargets.has(normalizeOptionText(option.label));
-    if (shouldBeChecked) selectedLabels.push(option.label);
-    if (option.checked !== shouldBeChecked) {
-      const result = await clickVisibleLabel(option, shouldBeChecked);
+    if (matches.indices.has(option.index) && !option.checked) {
+      const result = await clickVisibleLabel(option, true);
       if (!result.clicked) {
         return { selected: false, interactionFailed: Boolean(result.interactionFailed), reason: result.reason || `Checkbox for '${option.label}' could not be toggled.` };
       }
@@ -752,14 +902,30 @@ async function selectMultipleCheckboxOptions(group, targetLabels = []) {
   }
 
   for (const option of options) {
-    const shouldBeChecked = normTargets.has(normalizeOptionText(option.label));
     const actualChecked = await checkboxes.nth(option.index).evaluate(element => Boolean(element.checked));
-    if (actualChecked !== shouldBeChecked) {
-      return { selected: false, reason: `Checkbox state verification failed for option '${option.label}'. Expected: ${shouldBeChecked}, Actual: ${actualChecked}` };
+    if ((matches.indices.has(option.index) || option.checked) && !actualChecked) {
+      return { selected: false, reason: `Checkbox state verification failed for configured option '${option.label}'.` };
     }
   }
 
   return { selected: true, labels: selectedLabels };
+}
+
+function resolveMultiSelectTargets(targets = [], options = [], matcher) {
+  const indices = new Set();
+  const unmatched = [];
+  for (const target of targets) {
+    const matches = options.filter(option => !option.disabled && matcher(option.label, target));
+    if (matches.length !== 1) {
+      unmatched.push(String(target));
+      continue;
+    }
+    indices.add(matches[0].index);
+  }
+  if (unmatched.length) {
+    return { ok: false, unmatched, reason: `Configured choices were not uniquely available: ${unmatched.join(", ")}. No selections were changed.` };
+  }
+  return { ok: true, indices };
 }
 
 function isRorOrSafeNaSkill(semantic) {
@@ -1041,13 +1207,22 @@ async function discoverNaukriAnswerControls(container, semantic = {}) {
       selected: option.selected,
       disabled: option.disabled
     })).filter(option => option.label && !option.disabled));
-    return { type: "select", selectionMode: "single", container, control: select, controls: options };
+    const multiple = await select.evaluate(element => Boolean(element.multiple));
+    return { type: multiple ? "multi_select" : "select", selectionMode: multiple ? "multi" : "single", container, control: select, controls: options };
   }
 
   const customDropdowns = container.locator("[role='combobox'][aria-haspopup='listbox'], [aria-haspopup='listbox']");
   for (let index = 0; index < await customDropdowns.count(); index += 1) {
     const trigger = customDropdowns.nth(index);
-    if (await visible(trigger)) return { type: "custom_combobox", selectionMode: "single", container, control: trigger, controls: [] };
+    if (await visible(trigger)) {
+      const multiple = await trigger.evaluate(element => {
+        const controlledList = document.getElementById(element.getAttribute("aria-controls") || "");
+        return element.getAttribute("aria-multiselectable") === "true"
+          || controlledList?.getAttribute("aria-multiselectable") === "true"
+          || element.getAttribute("data-multiple") === "true";
+      });
+      return { type: multiple ? "custom_multi_combobox" : "custom_combobox", selectionMode: multiple ? "multi" : "single", container, control: trigger, controls: [] };
+    }
   }
 
   const textareas = container.locator("textarea");
@@ -1085,6 +1260,74 @@ async function discoverNaukriAnswerControls(container, semantic = {}) {
   return { type: "unsupported", selectionMode: "unknown", container, controls: [] };
 }
 
+async function discoverChatbotControlWithFallback(activeContainer, drawer, semantic = {}) {
+  let controlDiscovery = await discoverNaukriAnswerControls(activeContainer, semantic);
+  if (controlDiscovery.type === "unsupported" && drawer && activeContainer !== drawer) {
+    const answerAreas = drawer.locator(".textAreaWrapper");
+    for (let areaIndex = await answerAreas.count().catch(() => 0) - 1; areaIndex >= 0; areaIndex -= 1) {
+      const answerArea = answerAreas.nth(areaIndex);
+      if (!await answerArea.isVisible().catch(() => false)) continue;
+      const answerAreaDiscovery = await discoverNaukriAnswerControls(answerArea, semantic);
+      if (answerAreaDiscovery.type !== "unsupported") {
+        controlDiscovery = answerAreaDiscovery;
+        break;
+      }
+    }
+  }
+  return controlDiscovery;
+}
+
+async function extractControlMetaForReview(activeContainer, drawer, existingDiscovery = null) {
+  try {
+    let discovery = existingDiscovery;
+    if (!discovery || discovery.type === "unsupported") {
+      discovery = await discoverChatbotControlWithFallback(activeContainer, drawer, {});
+    }
+    const controlType = discovery?.type && discovery.type !== "unsupported" ? discovery.type : "";
+    const multiSelect = controlType === "checkbox_group"
+      || controlType === "multi_select"
+      || controlType === "custom_multi_combobox"
+      || discovery?.selectionMode === "multi";
+    const rawLabels = [];
+    if (Array.isArray(discovery?.controls) && discovery.controls.length) {
+      for (const item of discovery.controls) {
+        if (item?.disabled) continue;
+        const label = String(item?.label || "").replace(/\s+/g, " ").trim();
+        if (!label) continue;
+        if (controlType === "select" && String(item?.value ?? "") === "" && /^(?:choose|select(?:\s+an?\s+option)?|--+)$/i.test(label)) continue;
+        rawLabels.push(label);
+      }
+    } else if ((controlType === "custom_combobox" || controlType === "custom_multi_combobox") && discovery?.control) {
+      const scope = discovery.container || activeContainer;
+      const optionLocator = scope.locator("[role='option']");
+      let count = await optionLocator.count().catch(() => 0);
+      if (!count) {
+        await discovery.control.click({ timeout: 2000 }).catch(() => {});
+        await optionLocator.first().waitFor({ state: "visible", timeout: 1500 }).catch(() => {});
+        count = await optionLocator.count().catch(() => 0);
+      }
+      for (let index = 0; index < count; index += 1) {
+        const opt = optionLocator.nth(index);
+        if (!await opt.isVisible().catch(() => false)) continue;
+        const label = (await opt.getAttribute("aria-label").catch(() => "")
+          || await opt.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+        if (label) rawLabels.push(label);
+      }
+    }
+    const seen = new Set();
+    const options = [];
+    for (const label of rawLabels) {
+      const norm = label.toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      options.push(label);
+    }
+    return { controlType, multiSelect, options };
+  } catch {
+    return { controlType: "", multiSelect: false, options: [] };
+  }
+}
+
 function semanticControlAnswer(semantic, answer) {
   return semantic?.displayValue ?? answer;
 }
@@ -1097,17 +1340,21 @@ function findControlOption(answer, semantic, controls) {
 }
 
 async function applyNaukriAnswerControl(discovery, semantic, answer) {
+  if (semantic?.status !== "RESOLVED" || answer === undefined || answer === null || answer === "") {
+    return { status: "NEEDS_USER_INPUT", reason: "Safety gate rejected an answer without a verified deterministic resolution.", reasonCode: "SAFETY_GATE_REJECTED" };
+  }
   const controlType = discovery?.type;
   if (controlType === "unsupported") {
     return { status: "NEEDS_USER_INPUT", reason: "No supported answer control was discovered for the current question." };
   }
 
   const isRelocationLocationQuestion = semantic?.intent === "relocation_locations"
-    || Array.isArray(answer)
-    || (discovery.controls && discovery.controls.length > 0 && Boolean(findPriorityRelocationOption(semantic?.entities?.locations || ["Remote", "Pune", "Gurugram", "Noida", "Delhi/NCR"], discovery.controls)));
+    || semantic?.canonicalId === "willing_to_relocate"
+    || (semantic?.entities?.locations?.length > 0 && Array.isArray(answer));
 
   if (isRelocationLocationQuestion) {
-    const locations = Array.isArray(answer) ? answer : (semantic?.entities?.locations || ["Remote", "Pune", "Gurugram", "Noida", "Delhi/NCR"]);
+    const locations = Array.isArray(answer) ? answer : (semantic?.entities?.locations || []);
+    if (!locations.length) return { status: "NEEDS_USER_INPUT", reason: "Relocation locations are not explicitly configured." };
     if (controlType === "checkbox_group") {
       const result = await selectMultipleCheckboxLocations(discovery.group, locations);
       if (!result.selected) {
@@ -1341,6 +1588,28 @@ async function applyNaukriAnswerControl(discovery, semantic, answer) {
     return { status: "NEEDS_USER_INPUT", reason: "This checkbox group is not a supported single numeric experience answer." };
   }
 
+  if (controlType === "multi_select") {
+    const targets = Array.isArray(answer) ? answer : [answer];
+    const matcher = ["relocation_locations", "preferred_location", "job_location", "multi_select_locations"].includes(semantic?.intent)
+      ? (label, target) => isLocationMatched(label, [target])
+      : (label, target) => normalizeOptionText(label).replace(/[^\p{L}\p{N}]+/gu, " ").trim()
+        === normalizeOptionText(target).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const matches = resolveMultiSelectTargets(targets, discovery.controls, matcher);
+    if (!matches.ok) return { status: "NEEDS_USER_INPUT", reason: matches.reason };
+    const selectedIndices = new Set(discovery.controls.flatMap(option => option.selected ? [option.index] : []));
+    for (const index of matches.indices) selectedIndices.add(index);
+    try {
+      await discovery.control.selectOption([...selectedIndices].map(index => ({ value: discovery.controls[index].value })));
+    } catch (error) {
+      return { status: "FAILED", reason: `Native multi-select interaction failed: ${error.message}` };
+    }
+    const selected = await discovery.control.locator("option:checked").evaluateAll(elements => elements.map(element => element.value));
+    if ([...selectedIndices].some(index => !selected.includes(discovery.controls[index].value))) {
+      return { status: "FAILED", reason: "The native multi-select set could not be verified." };
+    }
+    return { status: "APPLIED", controlType, answer: [...selectedIndices].map(index => discovery.controls[index].label).join(", ") };
+  }
+
   if (controlType === "radio_group" || controlType === "button_options") {
     const option = findControlOption(answer, semantic, discovery.controls);
     if (!option) return { status: "NEEDS_USER_INPUT", reason: "No unique answer option matched the resolved canonical answer." };
@@ -1394,6 +1663,7 @@ async function applyNaukriAnswerControl(discovery, semantic, answer) {
       return { status: "FAILED", reason: `Custom dropdown could not be opened: ${error.message}` };
     }
     const options = discovery.container.locator("[role='option']");
+    await options.first().waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
     const visibleOptions = [];
     for (let index = 0; index < await options.count(); index += 1) {
       const control = options.nth(index);
@@ -1418,6 +1688,46 @@ async function applyNaukriAnswerControl(discovery, semantic, answer) {
     return { status: "APPLIED", controlType, answer: target.label };
   }
 
+  if (controlType === "custom_multi_combobox") {
+    const targets = Array.isArray(answer) ? answer : [answer];
+    try {
+      await discovery.control.click({ timeout: 5000 });
+    } catch (error) {
+      return { status: "FAILED", reason: `Custom multi-select could not be opened: ${error.message}` };
+    }
+    const options = discovery.container.locator("[role='option']");
+    await options.first().waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+    const visibleOptions = [];
+    for (let index = 0; index < await options.count(); index += 1) {
+      const option = options.nth(index);
+      if (!await option.isVisible().catch(() => false)) continue;
+      const label = (await option.getAttribute("aria-label").catch(() => "") || await option.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+      if (label) visibleOptions.push({ index, label, locator: option });
+    }
+    const matcher = ["relocation_locations", "preferred_location", "job_location", "multi_select_locations"].includes(semantic?.intent)
+      ? (label, target) => isLocationMatched(label, [target])
+      : (label, target) => normalizeOptionText(label).replace(/[^\p{L}\p{N}]+/gu, " ").trim()
+        === normalizeOptionText(target).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const matches = resolveMultiSelectTargets(targets, visibleOptions, matcher);
+    if (!matches.ok) return { status: "NEEDS_USER_INPUT", reason: matches.reason };
+    for (const index of matches.indices) {
+      const target = visibleOptions[index];
+      const selected = await target.locator.getAttribute("aria-selected").catch(() => "false");
+      if (selected !== "true") {
+        try {
+          await target.locator.scrollIntoViewIfNeeded();
+          await target.locator.click({ timeout: 5000 });
+        } catch (error) {
+          return { status: "FAILED", reason: `Custom multi-select option interaction failed: ${error.message}` };
+        }
+      }
+    }
+    const verified = await Promise.all([...matches.indices].map(async index =>
+      await visibleOptions[index].locator.getAttribute("aria-selected").catch(() => "false") === "true"));
+    if (verified.some(value => !value)) return { status: "FAILED", reason: "The custom multi-select answer set could not be verified." };
+    return { status: "APPLIED", controlType, answer: [...matches.indices].map(index => visibleOptions[index].label).join(", ") };
+  }
+
   if (controlType === "textarea" || controlType === "contenteditable" || controlType === "text_input") {
     const text = String(semanticControlAnswer(semantic, answer));
     try {
@@ -1438,19 +1748,14 @@ async function applyNaukriAnswerControl(discovery, semantic, answer) {
 }
 
 const EXPLICIT_NA_OPTIONS = new Set(["na", "n/a", "not applicable", "not available"]);
-const CONSTRAINED_NA_QUESTION = /\b(?:how many|how much|years?|salary|ctc|compensation|location|city|where|date|last working day|\blwd\b|notice period|phone|mobile|age|numeric|number|expected|current pay|total experience|work experience|experience range|experience level)\b/i;
-
-function isSafeFreeTextNaQuestion(question) {
-  return !CONSTRAINED_NA_QUESTION.test(String(question || ""));
-}
 
 async function applyNaukriNaFallback(container, question) {
+  if (questionMapper.sensitiveField(question)) {
+    return { status: "NEEDS_USER_INPUT", reason: "Sensitive personal questions cannot receive a generic NA fallback.", reasonCode: "UNVERIFIED_PERSONAL_DECLARATION" };
+  }
   const discovery = await discoverNaukriAnswerControls(container, { intent: "unknown" });
   if (["textarea", "contenteditable", "text_input"].includes(discovery.type)) {
-    if (!isSafeFreeTextNaQuestion(question)) {
-      return { status: "NEEDS_USER_INPUT", reason: "NA is not safe for a constrained numeric or personal-fact question." };
-    }
-    return applyNaukriAnswerControl(discovery, { intent: "unknown" }, "NA");
+    return { status: "NEEDS_USER_INPUT", reason: "A free-text answer cannot be replaced with a generic NA response without explicit user confirmation." };
   }
 
   if (discovery.type === "custom_combobox") {
@@ -1495,17 +1800,17 @@ async function applyNaukriNaFallback(container, question) {
     }
     return { status: "APPLIED", controlType: discovery.type, answer: selection.label };
   }
-  return applyNaukriAnswerControl(discovery, { intent: "unknown" }, explicitOption.label);
+  return applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "explicit_na_option" }, explicitOption.label);
 }
 
 async function pageHasTerminalAcknowledgement(page) {
   const messages = await page.locator(".botMsg.msg").evaluateAll(elements =>
     elements.map(element => (element.innerText || element.textContent || "").replace(/\s+/g, " ").trim())
   ).catch(() => []);
-  if (messages.some(message => classifyNaukriChatbotMessage(message) === "TERMINAL")) return true;
+  if (messages.some(message => classifyNaukriChatbotMessage(message) === "COMPLETION_MESSAGE")) return true;
   const bodyLines = (await page.locator("body").innerText().catch(() => ""))
     .split(/\r?\n/).map(line => line.replace(/\s+/g, " ").trim()).filter(Boolean);
-  return bodyLines.some(line => classifyNaukriChatbotMessage(line) === "TERMINAL");
+  return bodyLines.some(line => classifyNaukriChatbotMessage(line) === "COMPLETION_MESSAGE");
 }
 
 function parseNaukriSaveApplyResult(url, expectedJobId = "") {
@@ -1588,7 +1893,7 @@ async function detectNaukriApplicationRoute(page, pagesBeforeApply = [], expecte
   const drawer = page.locator(".chatbot_Drawer").first();
   if (await drawer.count().catch(() => 0) && await drawer.isVisible().catch(() => false)) {
     const currentMessage = await getLatestChatbotMessageContext(drawer);
-    if (currentMessage && classifyNaukriChatbotMessage(currentMessage.question) === "QUESTION") {
+    if (currentMessage && classifyNaukriChatbotMessage(currentMessage.question) === "USER_QUESTION") {
       return { type: "CHATBOT" };
     }
   }
@@ -1678,7 +1983,7 @@ async function skipCurrentNaukriQuestion(page, drawer, messageContext, semantic 
     await page.waitForTimeout(250);
     const nextContext = await getLatestChatbotMessageContext(drawer);
     if (!nextContext) return { status: "CURRENT_QUESTION_SKIPPED", question: previousQuestion };
-    if (classifyNaukriChatbotMessage(nextContext.question) === "TERMINAL") {
+    if (classifyNaukriChatbotMessage(nextContext.question) === "COMPLETION_MESSAGE") {
       return { status: "CURRENT_QUESTION_SKIPPED", question: previousQuestion, terminalAcknowledgement: true };
     }
     if (nextContext.question !== previousQuestion) {
@@ -1726,7 +2031,7 @@ async function saveNaukriChatbotAnswerAndVerifyAdvance(page, drawer, messageCont
       ? { advanced: true, terminalAcknowledgement: true }
       : { advanced: false, failed: true, reason: "Save was clicked but no next question or terminal acknowledgement appeared." };
   }
-  if (classifyNaukriChatbotMessage(nextContext.question) === "TERMINAL") {
+  if (classifyNaukriChatbotMessage(nextContext.question) === "COMPLETION_MESSAGE") {
     return { advanced: true, terminalAcknowledgement: true, nextQuestion: nextContext.question };
   }
   if (nextContext.question !== messageContext.question) {
@@ -1776,7 +2081,7 @@ async function watchForTerminalAcknowledgement(page) {
 
 async function resolveNaukriChatbotMessage(message, answerResolver) {
   const disposition = classifyNaukriChatbotMessage(message);
-  if (disposition !== "QUESTION") return { disposition };
+  if (disposition !== "USER_QUESTION") return { disposition };
   return { disposition, answer: await answerResolver(message) };
 }
 
@@ -1890,16 +2195,48 @@ async function discoverJobs(page) {
 
     return all.map(node => {
       const root = node.closest("article") || node;
-      const hasSelectableCheckbox = [...root.querySelectorAll(
-        "input[type='checkbox'], [role='checkbox'], [aria-checked='true'], [aria-checked='false'], .naukicon-ot-checkbox, .naukicon-ot-Checked"
-      )].some(control => {
-        const style = getComputedStyle(control);
-        const rect = control.getBoundingClientRect();
-        const visible = rect.width > 0 && rect.height > 0
-          && style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0"
-          && !control.closest("[hidden], [aria-hidden='true'], [inert]");
-        return visible && !control.disabled && control.getAttribute("aria-disabled") !== "true";
-      });
+      const hasSelectableCheckbox = Boolean((() => {
+        const controls = [
+          ...root.querySelectorAll(
+            ".tuple-check-box, .saveJobContainer, input[type='checkbox'], [role='checkbox'], [aria-checked='true'], [aria-checked='false'], .naukicon-ot-checkbox, .naukicon-ot-Checked"
+          )
+        ];
+        return controls.some(control => {
+          if (control.disabled || control.getAttribute("aria-disabled") === "true") return false;
+          if (control.closest("[hidden], [inert]")) return false;
+
+          if (control.tagName === "INPUT" && control.type === "checkbox") {
+            const style = getComputedStyle(control);
+            if (style.display === "none" || style.visibility === "hidden") {
+              const label = control.id
+                ? root.querySelector(`label[for="${CSS.escape ? CSS.escape(control.id) : control.id}"]`)
+                : control.closest("label");
+              if (label) {
+                const lStyle = getComputedStyle(label);
+                const lRect = label.getBoundingClientRect();
+                return lRect.width > 0 && lRect.height > 0 && lStyle.display !== "none" && lStyle.visibility !== "hidden" && lStyle.opacity !== "0";
+              }
+              return false;
+            }
+            const rect = control.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return true;
+            const label = control.id
+              ? root.querySelector(`label[for="${CSS.escape ? CSS.escape(control.id) : control.id}"]`)
+              : control.closest("label");
+            if (label) {
+              const lStyle = getComputedStyle(label);
+              const lRect = label.getBoundingClientRect();
+              return lRect.width > 0 && lRect.height > 0 && lStyle.display !== "none" && lStyle.visibility !== "hidden" && lStyle.opacity !== "0";
+            }
+            return false;
+          }
+
+          const style = getComputedStyle(control);
+          const rect = control.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0
+            && style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
+        });
+      })());
       const text = (root.innerText || root.textContent || "").replace(/\s+/g, " ").trim();
       const readText = selector => {
         const target = root.querySelector(selector);
@@ -2055,7 +2392,30 @@ async function findApplyButton(page) {
   return null;
 }
 
-async function queueUnresolvedQuestion(job, sectionName, question, reason = "No reliable answer available for the question.") {
+async function findJobPageApplyButton(page) {
+  const selectors = [
+    "#apply-button",
+    "button.apply-button",
+    "[class*='apply-button']",
+    "button:has-text('Apply')",
+    "a:has-text('Apply')",
+    "[role='button']:has-text('Apply')"
+  ];
+  for (const selector of selectors) {
+    const locator = page.locator(selector);
+    const count = await locator.count().catch(() => 0);
+    for (let i = 0; i < count; i++) {
+      const item = locator.nth(i);
+      if (!await item.isVisible().catch(() => false)) continue;
+      const disabled = await item.evaluate(el => el.disabled || el.getAttribute("aria-disabled") === "true").catch(() => false);
+      if (!disabled) return item;
+    }
+  }
+  return null;
+}
+
+
+async function queueUnresolvedQuestion(job, sectionName, question, reason = "No reliable answer available for the question.", safetyDiagnostic = {}) {
   if (!question || !String(question).trim()) return;
   try {
     const queue = reviewQueue.loadQueue();
@@ -2066,10 +2426,14 @@ async function queueUnresolvedQuestion(job, sectionName, question, reason = "No 
       portal: "naukri",
       portalUrl: "",
       blockedReason: reason,
+      safetyDiagnostic,
       humanRequiredFields: [{
         label: String(question).trim(),
         canonicalId: questionMapper.canonicalQuestion(String(question).trim()) || "",
-        source: "naukri"
+        source: "naukri",
+        ...(Array.isArray(safetyDiagnostic?.options) && safetyDiagnostic.options.length ? { options: safetyDiagnostic.options } : {}),
+        ...(safetyDiagnostic?.controlType ? { controlType: safetyDiagnostic.controlType } : {}),
+        ...(safetyDiagnostic?.multiSelect ? { multiSelect: true } : {})
       }]
     };
     reviewQueue.updateFromFormResults([payload], [], reviewQueue.DEFAULT_QUEUE_FILE);
@@ -2192,7 +2556,7 @@ async function handleNaukriRecruiterChatbot(page, job, applicationConfig, profil
 
   let answeredCount = 0;
   let skippedCount = 0;
-  const skipOrRequireUser = async (messageContext, question, canonicalId, semantic, reason, allowNaFallback = true) => {
+  const skipOrRequireUser = async (messageContext, question, canonicalId, semantic, reason, allowNaFallback = true, existingDiscovery = null) => {
     const skipResult = await skipCurrentNaukriQuestion(page, drawer, messageContext, semantic);
     if (skipResult.status === "CURRENT_QUESTION_SKIPPED") {
       skippedCount += 1;
@@ -2226,9 +2590,25 @@ async function handleNaukriRecruiterChatbot(page, job, applicationConfig, profil
       }
     }
 
-    await queueUnresolvedQuestion(job, "naukri", question, reason);
+    const controlMeta = await extractControlMetaForReview(messageContext?.container, drawer, existingDiscovery);
+    await queueUnresolvedQuestion(job, "naukri", question, reason, {
+      reasonCode: semantic?.reasonCode || (semantic?.status === "NEEDS_USER_INPUT" ? "MISSING_OR_AMBIGUOUS_CONFIGURATION" : "UNVERIFIED_ANSWER"),
+      canonicalCategory: semantic?.canonicalCategory || null,
+      resolutionSource: semantic?.answerSource || null,
+      ...controlMeta
+    });
     return {
-      result: finish({ status: "NEEDS_USER_INPUT", question, canonicalId, answeredCount, skippedCount, reason: naResult?.reason || reason })
+      result: finish({
+        status: "NEEDS_USER_INPUT",
+        question,
+        canonicalId,
+        answeredCount,
+        skippedCount,
+        ...(controlMeta.options.length ? { options: controlMeta.options } : {}),
+        ...(controlMeta.controlType ? { controlType: controlMeta.controlType } : {}),
+        ...(controlMeta.multiSelect ? { multiSelect: true } : {}),
+        reason: naResult?.reason || reason
+      })
     };
   };
 
@@ -2239,8 +2619,9 @@ async function handleNaukriRecruiterChatbot(page, job, applicationConfig, profil
       return finish({ status: "COMPLETED", answeredCount, reason: "The chatbot is no longer presenting recruiter questions." });
     }
 
-    const disposition = classifyNaukriChatbotMessage(currentQuestion);
-    if (disposition === "TERMINAL") {
+    const hasAnswerControl = await messageContext.container.locator("input:not([type='hidden']):not([type='submit']):not([type='button']), select, textarea, [role='radio'], [role='combobox'], [role='textbox']").count().catch(() => 0) > 0;
+    const disposition = classifyNaukriChatbotMessage(currentQuestion, { hasAnswerControl });
+    if (disposition === "COMPLETION_MESSAGE") {
       console.log(`Naukri chatbot terminal acknowledgement: ${currentQuestion}`);
       return finish({
         status: "TERMINAL_ACKNOWLEDGED",
@@ -2252,33 +2633,41 @@ async function handleNaukriRecruiterChatbot(page, job, applicationConfig, profil
     }
 
     const canonicalId = questionMapper.canonicalQuestion(currentQuestion, { experienceYearsRule: true }) || "";
-    if (disposition !== "QUESTION") {
+    if (disposition === "INFORMATIONAL_TEXT") {
+      const skipped = await skipCurrentNaukriQuestion(page, drawer, messageContext, null);
+      console.log(JSON.stringify({ event: "naukri_question_classification", text: currentQuestion, classification: disposition, resolutionSource: null, reason: skipped.status === "CURRENT_QUESTION_SKIPPED" ? "informational message skipped" : "informational text has no answer request" }));
+      if (skipped.status === "CURRENT_QUESTION_SKIPPED") { skippedCount += 1; continue; }
+      return finish({ status: "COMPLETED", answeredCount, skippedCount, reason: `Informational chatbot text did not request an answer: ${currentQuestion}` });
+    }
+    if (disposition !== "USER_QUESTION") {
       const reason = `Chatbot message could not be confidently classified as a recruiter question: ${currentQuestion}`;
+      console.log(JSON.stringify({ event: "naukri_question_classification", text: currentQuestion, classification: disposition, resolutionSource: null, reason }));
       const unresolved = await skipOrRequireUser(messageContext, currentQuestion, canonicalId, null, reason, false);
       if (unresolved.continue) continue;
       return unresolved.result;
     }
     const answerResult = await resolveNaukriAnswerDetails(currentQuestion, applicationConfig, profile);
     let answer = answerResult.answer;
+    const hasConfiguredAnswer = answer !== undefined && answer !== null && answer !== "";
+    const classification = hasConfiguredAnswer ? "CONFIG_ANSWERABLE" : "UNSUPPORTED_QUESTION";
+    if (/\b(?:served in|serve in|military service|military)\b/i.test(currentQuestion)
+        || /\bapplied through the link in the job description\b/i.test(currentQuestion)) answer = undefined;
+    console.log(JSON.stringify({ event: "naukri_question_classification", text: currentQuestion, classification: answer !== undefined && answer !== null && answer !== "" ? classification : "UNSUPPORTED_QUESTION", resolutionSource: answerResult.semantic?.answerSource || null, reason: answer === undefined || answer === null || answer === "" ? (answerResult.semantic?.reason || "No verified configured answer; user confirmation required") : null }));
 
     const activeContainer = messageContext.container;
-    let controlDiscovery = await discoverNaukriAnswerControls(activeContainer, answerResult.semantic);
-    if (controlDiscovery.type === "unsupported" && activeContainer !== drawer) {
-      const answerAreas = drawer.locator(".textAreaWrapper");
-      for (let areaIndex = await answerAreas.count().catch(() => 0) - 1; areaIndex >= 0; areaIndex -= 1) {
-        const answerArea = answerAreas.nth(areaIndex);
-        if (!await answerArea.isVisible().catch(() => false)) continue;
-        const answerAreaDiscovery = await discoverNaukriAnswerControls(answerArea, answerResult.semantic);
-        if (answerAreaDiscovery.type !== "unsupported") {
-          controlDiscovery = answerAreaDiscovery;
-          break;
-        }
-      }
-    }
+    const controlDiscovery = await discoverChatbotControlWithFallback(activeContainer, drawer, answerResult.semantic);
 
     if (answer === undefined || answer === null || answer === "") {
+      if (answerResult.semantic?.intent === "unknown_skill_experience"
+          || /\b(?:served in|serve in|military service|military)\b/i.test(currentQuestion)
+          || /\bapplied through the link in the job description\b/i.test(currentQuestion)) {
+        const reason = answerResult.semantic?.reason || "This question requires verified application state or personal confirmation and cannot be inferred from unrelated configuration.";
+        const unresolved = await skipOrRequireUser(messageContext, currentQuestion, canonicalId, answerResult.semantic, reason, true, controlDiscovery);
+        if (unresolved.continue) continue;
+        return unresolved.result;
+      }
       const options = Array.isArray(controlDiscovery?.controls) ? controlDiscovery.controls : [];
-      const llmResult = await questionResolver.resolveQuestion({
+      const llmResult = await hybridResolver.resolve({
         question: currentQuestion,
         controlType: controlDiscovery.type,
         options,
@@ -2287,20 +2676,38 @@ async function handleNaukriRecruiterChatbot(page, job, applicationConfig, profil
         skipDeterministic: true
       });
 
-      if (llmResult.status === "RESOLVED") {
-        answer = llmResult.answer;
-        console.log(`Qwen resolved question: "${currentQuestion}" -> ${JSON.stringify(answer)}`);
-      } else {
+      if (llmResult.status !== "RESOLVED") {
         const reason = llmResult.reason || `Recruiter question could not be resolved from profile/mapper or LLM: ${currentQuestion}`;
-        const unresolved = await skipOrRequireUser(messageContext, currentQuestion, canonicalId, answerResult.semantic, reason);
+        const unresolved = await skipOrRequireUser(messageContext, currentQuestion, canonicalId, answerResult.semantic, reason, true, controlDiscovery);
         if (unresolved.continue) continue;
         return unresolved.result;
       }
+
+      answer = llmResult.answer;
+      answerResult.semantic = {
+        status: "RESOLVED",
+        source: llmResult.source,
+        confidence: llmResult.confidence,
+        canonicalId: llmResult.canonicalQuestionId,
+        resolver: `hybrid-llm:${llmResult.source}`
+      };
     }
 
     const controlResult = await applyNaukriAnswerControl(controlDiscovery, answerResult.semantic, answer);
+    console.log(JSON.stringify({
+      event: "naukri_control_resolution",
+      text: currentQuestion,
+      controlType: controlDiscovery.type,
+      optionCount: controlDiscovery.controls?.length || 0,
+      answerSource: answerResult.semantic?.answerSource || (answerResult.semantic?.resolver ? `resolver:${answerResult.semantic.resolver}` : null),
+      requestedChoiceCount: Array.isArray(answer) ? answer.length : (answer === undefined || answer === null ? 0 : 1),
+      status: controlResult.status,
+      safetyCheckFailed: controlResult.status === "NEEDS_USER_INPUT",
+      reasonCode: controlResult.reasonCode || answerResult.semantic?.reasonCode || null,
+      reason: controlResult.reason || null
+    }));
     if (controlResult.status === "NEEDS_USER_INPUT") {
-      const unresolved = await skipOrRequireUser(messageContext, currentQuestion, canonicalId, answerResult.semantic, controlResult.reason, false);
+      const unresolved = await skipOrRequireUser(messageContext, currentQuestion, canonicalId, answerResult.semantic, controlResult.reason, false, controlDiscovery);
       if (unresolved.continue) continue;
       return unresolved.result;
     }
@@ -2445,7 +2852,10 @@ async function finalizeJob(page, job, history, sectionName, applicationConfig, p
     noteHistory(history, job, "NEEDS_USER_INPUT", sectionName, {
       reason: `${chatbotResult.reason || "Recruiter question unresolved."}`,
       question: chatbotResult.question || "",
-      canonicalId: chatbotResult.canonicalId || ""
+      canonicalId: chatbotResult.canonicalId || "",
+      ...(Array.isArray(chatbotResult.options) && chatbotResult.options.length ? { options: chatbotResult.options } : {}),
+      ...(chatbotResult.controlType ? { controlType: chatbotResult.controlType } : {}),
+      ...(chatbotResult.multiSelect ? { multiSelect: true } : {})
     });
     status.status = "NEEDS_USER_INPUT";
     return status;
@@ -2508,7 +2918,15 @@ async function finalizeJob(page, job, history, sectionName, applicationConfig, p
   return status;
 }
 
-async function processSection(page, section, history, applicationConfig, profile, inspectOnly, dryRun, limit, browserConfig = {}) {
+// limit = jobs to APPLY in this section (real runs); in dry-run / inspect-only it caps processed jobs.
+// processCap = hard cap on processed jobs, so a run where most jobs need input cannot go on forever.
+async function processSection(page, section, history, applicationConfig, profile, inspectOnly, dryRun, limit, browserConfig = {}, tabManager = null, applyLimitTracker = createApplyLimitTracker(), processCap = Number.POSITIVE_INFINITY) {
+  const limitCountsApplied = !dryRun && !inspectOnly;
+  if (!tabManager && page && typeof page.context === "function") {
+    const existing = page.context().pages ? page.context().pages().filter(p => p !== page) : [];
+    tabManager = new NaukriTabManager(page.context(), existing);
+    tabManager.setMainPage(page);
+  }
   console.log(`\nSection: ${section.name}`);
   let initialState;
   try {
@@ -2554,7 +2972,7 @@ async function processSection(page, section, history, applicationConfig, profile
   const jobsDiscovered = uniqueVisibleJobs.length;
   const jobsWithSelectableCheckbox = uniqueVisibleJobs.filter(j => Boolean(j.hasSelectableCheckbox)).length;
   const jobsWithoutCheckbox = jobsDiscovered - jobsWithSelectableCheckbox;
-  const excludedByHistory = uniqueVisibleJobs.filter(j => isJobPermanentlyExcludedByHistory(history, j.jobId)).length;
+  const excludedByHistory = uniqueVisibleJobs.filter(j => isJobPermanentlyExcludedByHistory(history, j.jobId, j)).length;
 
   if (inspectOnly) {
     console.log(`Found jobs: ${jobsDiscovered}`);
@@ -2580,7 +2998,7 @@ async function processSection(page, section, history, applicationConfig, profile
 
   const unprocessedJobs = [];
   for (const job of uniqueVisibleJobs) {
-    if (isJobPermanentlyExcludedByHistory(history, job.jobId)) continue;
+    if (isJobPermanentlyExcludedByHistory(history, job.jobId, job)) continue;
     unprocessedJobs.push(job);
   }
 
@@ -2624,10 +3042,164 @@ async function processSection(page, section, history, applicationConfig, profile
   let jobsNeedingUserInput = 0;
   let unresolvedQuestions = 0;
 
+  const totalJobs = uniqueJobs.length;
+  let jobIndex = 0;
   for (const queuedJob of uniqueJobs) {
-    if (Number.isFinite(limit) && processed >= limit) break;
+    if (Number.isFinite(limit) && (limitCountsApplied ? applied : processed) >= limit) break;
+    if (processed >= processCap) break;
+    if (applyLimitTracker.limitReached) break;
+    jobIndex += 1;
     let job = queuedJob;
+    console.log(`[Job] Processing job ${jobIndex}/${totalJobs}`);
 
+    let jobPage = null;
+    if (tabManager) {
+      jobPage = await tabManager.getOrCreateJobPage();
+    }
+
+    if (jobPage && job.url && isNaukriHostname(job.url)) {
+      let outcome = "UNVERIFIED";
+      try {
+        console.log(`Job: ${job.title || "Unknown title"}`);
+        console.log(`Company: ${job.company || "Unknown company"}`);
+        console.log(`Job ID: ${job.jobId}`);
+
+        try {
+          await jobPage.goto(job.url, { waitUntil: "domcontentloaded", timeout: 30000 });
+          await safeWait(jobPage, 1200);
+        } catch (navError) {
+          console.error(`Navigation timeout opening job ${job.jobId}: ${navError.message}`);
+          outcome = "FAILED";
+          noteHistory(history, job, "FAILED", section.name, { reason: `Navigation failed: ${navError.message}` });
+          saveHistory(history);
+          failed += 1;
+          processed += 1;
+          continue;
+        }
+
+        const bodyText = (await jobPage.locator("body").innerText().catch(() => "")).toLowerCase();
+        if (bodyText.includes("already applied") || bodyText.includes("application sent") || bodyText.includes("applied to this job")) {
+          noteHistory(history, job, "APPLIED", section.name, { reason: "Already applied indicated on job page." });
+          saveHistory(history);
+          outcome = "APPLIED";
+          applied += 1;
+          processed += 1;
+          continue;
+        }
+
+        const applyButton = await findJobPageApplyButton(jobPage);
+        if (!applyButton) {
+          noteHistory(history, job, "NEEDS_USER_INPUT", section.name, { reason: "No valid Apply control was available on job page." });
+          saveHistory(history);
+          outcome = "NEEDS_USER_INPUT";
+          needsUserInput += 1;
+          jobsNeedingUserInput += 1;
+          unresolvedQuestions += 1;
+          processed += 1;
+          continue;
+        }
+
+        const applyText = (await applyButton.innerText().catch(() => "")) || (await applyButton.getAttribute("aria-label").catch(() => "")) || "";
+        if (isExternalApplicationRouteLabel(applyText)) {
+          noteHistory(history, job, "SKIPPED_EXTERNAL", section.name, { reason: `External application route: ${applyText}` });
+          saveHistory(history);
+          outcome = "SKIPPED_EXTERNAL";
+          skippedExternal += 1;
+          processed += 1;
+          continue;
+        }
+
+        if (dryRun) {
+          console.log("Dry-run: Apply control detected on job page; submission not clicked.");
+          outcome = "APPLIED";
+          processed += 1;
+          continue;
+        }
+
+        const pagesBeforeApply = jobPage.context().pages();
+        const applyApiWatch = watchApplyApi(jobPage);
+        let applyRejection = "";
+        try {
+          await applyButton.click({ timeout: 10000 });
+          await safeWait(jobPage, 2000);
+          applyRejection = await detectApplyRejection(jobPage, applyApiWatch.seen.status);
+        } finally {
+          applyApiWatch.stop();
+        }
+        const dailyLimitHit = applyLimitTracker.record(Boolean(applyRejection));
+        if (applyRejection) {
+          console.log(applyRejection);
+          noteHistory(history, job, DAILY_LIMIT_STATUS, section.name, { reason: applyRejection });
+          saveHistory(history);
+          outcome = DAILY_LIMIT_STATUS;
+          processed += 1;
+          if (dailyLimitHit) console.log("Naukri refused consecutive applications; stopping the run.");
+          continue;
+        }
+
+        const applicationRoute = await waitForNaukriApplicationRoute(jobPage, pagesBeforeApply, 6000, job.jobId);
+        if (applicationRoute.type === "EXTERNAL_ROUTE" || applicationRoute.type === "EXTERNAL_REDIRECT") {
+          const reason = applicationRoute.type === "EXTERNAL_ROUTE"
+            ? `Naukri selected external application route: ${applicationRoute.label}.`
+            : `Naukri redirected to external application page: ${applicationRoute.url}.`;
+          noteHistory(history, job, "SKIPPED_EXTERNAL", section.name, { reason });
+          saveHistory(history);
+          outcome = "SKIPPED_EXTERNAL";
+          skippedExternal += 1;
+          processed += 1;
+        } else if (applicationRoute.type === "APPLIED") {
+          const stabilizationDelayMs = getStabilizationDelayMs(applicationConfig, browserConfig);
+          await safeWait(jobPage, stabilizationDelayMs);
+          noteHistory(history, job, "APPLIED", section.name, {
+            reason: "Direct apply succeeded via saveApply with status 200.",
+            routeUrl: applicationRoute.url,
+            statusCode: applicationRoute.statusCode || 200
+          });
+          saveHistory(history);
+          outcome = "APPLIED";
+          applied += 1;
+          processed += 1;
+        } else if (applicationRoute.type === "CHATBOT") {
+          const targetPage = (applicationRoute.page && applicationRoute.page !== jobPage) ? applicationRoute.page : jobPage;
+          const result = await finalizeJob(targetPage, job, history, section.name, applicationConfig, profile, false, false, job.url, browserConfig);
+          outcome = result.status;
+          saveHistory(history);
+          processed += 1;
+          if (result.status === "APPLIED") applied += 1;
+          else if (result.status === "NEEDS_USER_INPUT") {
+            needsUserInput += 1;
+            jobsNeedingUserInput += 1;
+            unresolvedQuestions += Number(result.unresolvedQuestionCount || 1);
+          } else if (result.status === "FAILED") failed += 1;
+          else if (result.status === "UNVERIFIED") unverified += 1;
+          else if (result.status === "SKIPPED_EXTERNAL") skippedExternal += 1;
+        } else {
+          const reason = `Unable to determine Naukri application route after Apply: ${applicationRoute.url || jobPage.url()}`;
+          noteHistory(history, job, "SKIPPED_UNKNOWN_ROUTE", section.name, { reason });
+          saveHistory(history);
+          outcome = "SKIPPED_UNKNOWN_ROUTE";
+          skippedUnknownRoute += 1;
+          processed += 1;
+        }
+      } catch (err) {
+        console.error(`Failed processing ${job.jobId}: ${err.message}`);
+        outcome = "FAILED";
+        if (!dryRun) {
+          noteHistory(history, job, "FAILED", section.name, { reason: err.message });
+          saveHistory(history);
+          failed += 1;
+        }
+        processed += 1;
+      } finally {
+        console.log(`[Job] Outcome: ${outcome}`);
+        if (tabManager) {
+          await tabManager.cleanupPopups();
+        }
+      }
+      continue;
+    }
+
+    let outcome = "UNVERIFIED";
     try {
       const sectionState = await ensureSectionActive(page, section.name);
       const liveJob = sectionState.jobs.find(item => normalizeJobId(item.jobId) === normalizeJobId(queuedJob.jobId));
@@ -2640,6 +3212,7 @@ async function processSection(page, section, history, applicationConfig, profile
           reason: "The live job article no longer has a visible selectable checkbox control."
         });
         saveHistory(history);
+        outcome = "SKIPPED_NO_CHECKBOX";
         skippedNoCheckbox += 1;
         processed += 1;
         continue;
@@ -2659,6 +3232,7 @@ async function processSection(page, section, history, applicationConfig, profile
       if (selectedAfter !== 1) {
         console.log("Selection failed: exactly one job was not selected.");
         await clearSelectedJobs(page);
+        outcome = "FAILED";
         processed += 1;
         await restoreSectionUrl(page, sectionUrl);
         continue;
@@ -2669,12 +3243,11 @@ async function processSection(page, section, history, applicationConfig, profile
         const applyButton = await findApplyButton(page);
         if (!applyButton) {
           console.log("Dry-run: no valid Apply control was found for the selected job.");
-          await clearSelectedJobs(page);
-          processed += 1;
-          await restoreSectionUrl(page, sectionUrl);
-          continue;
+          outcome = "NEEDS_USER_INPUT";
+        } else {
+          console.log("Dry-run: Apply control detected; submission not clicked.");
+          outcome = "APPLIED";
         }
-        console.log("Dry-run: Apply control detected; submission not clicked.");
         await clearSelectedJobs(page);
         processed += 1;
         await restoreSectionUrl(page, sectionUrl);
@@ -2685,6 +3258,7 @@ async function processSection(page, section, history, applicationConfig, profile
       if (!applyButton) {
         noteHistory(history, job, "NEEDS_USER_INPUT", section.name, { reason: "No valid Apply control was available." });
         saveHistory(history);
+        outcome = "NEEDS_USER_INPUT";
         needsUserInput += 1;
         jobsNeedingUserInput += 1;
         unresolvedQuestions += 1;
@@ -2695,8 +3269,27 @@ async function processSection(page, section, history, applicationConfig, profile
       }
 
       const pagesBeforeApply = page.context().pages();
-      await applyButton.click({ timeout: 10000 });
-      await safeWait(page, 2000);
+      const applyApiWatch = watchApplyApi(page);
+      let applyRejection = "";
+      try {
+        await applyButton.click({ timeout: 10000 });
+        await safeWait(page, 2000);
+        applyRejection = await detectApplyRejection(page, applyApiWatch.seen.status);
+      } finally {
+        applyApiWatch.stop();
+      }
+      const dailyLimitHit = applyLimitTracker.record(Boolean(applyRejection));
+      if (applyRejection) {
+        console.log(applyRejection);
+        noteHistory(history, job, DAILY_LIMIT_STATUS, section.name, { reason: applyRejection });
+        saveHistory(history);
+        outcome = DAILY_LIMIT_STATUS;
+        processed += 1;
+        if (dailyLimitHit) console.log("Naukri refused consecutive applications; stopping the run.");
+        if (isNaukriHostname(page.url())) await clearSelectedJobs(page).catch(() => {});
+        await restoreSectionUrl(page, sectionUrl);
+        continue;
+      }
 
       const applicationRoute = await waitForNaukriApplicationRoute(page, pagesBeforeApply, 6000, job.jobId);
       if (applicationRoute.type === "EXTERNAL_ROUTE" || applicationRoute.type === "EXTERNAL_REDIRECT") {
@@ -2705,20 +3298,17 @@ async function processSection(page, section, history, applicationConfig, profile
           : `Naukri redirected to external application page: ${applicationRoute.url}.`;
         noteHistory(history, job, "SKIPPED_EXTERNAL", section.name, { reason });
         saveHistory(history);
+        outcome = "SKIPPED_EXTERNAL";
         skippedExternal += 1;
         if (applicationRoute.page && applicationRoute.page !== page) {
-          await applicationRoute.page.close().catch(() => {});
+          if (tabManager) await tabManager.closePopup(applicationRoute.page);
+          else await applicationRoute.page.close().catch(() => {});
         }
         const restored = await navigateBackToOriginalJobUrl(page, originalJobUrl);
         if (!restored.restored) console.error(`SKIPPED_EXTERNAL job ${job.jobId}; return to original job URL failed: ${restored.reason}`);
         if (isNaukriHostname(page.url())) await clearSelectedJobs(page).catch(() => {});
         processed += 1;
         await restoreSectionUrl(page, sectionUrl);
-        await safeWait(page, 1000);
-        const refreshedJobs = await discoverJobs(page);
-        if (refreshedJobs.filter(item => String(item.jobId || "").trim()).length) {
-          console.log(`Re-scanned section after external route: ${refreshedJobs.length} visible jobs remain.`);
-        }
         continue;
       }
       if (applicationRoute.type === "APPLIED") {
@@ -2731,41 +3321,35 @@ async function processSection(page, section, history, applicationConfig, profile
           statusCode: applicationRoute.statusCode || 200
         });
         saveHistory(history);
+        outcome = "APPLIED";
         applied += 1;
         if (applicationRoute.page && applicationRoute.page !== page) {
-          await applicationRoute.page.close().catch(() => {});
+          if (tabManager) await tabManager.closePopup(applicationRoute.page);
+          else await applicationRoute.page.close().catch(() => {});
         }
         const restored = await navigateBackToOriginalJobUrl(page, originalJobUrl);
         if (!restored.restored) console.error(`APPLIED job ${job.jobId}; return to original job URL failed: ${restored.reason}`);
         if (isNaukriHostname(page.url())) await clearSelectedJobs(page).catch(() => {});
         processed += 1;
         await restoreSectionUrl(page, sectionUrl);
-        await safeWait(page, 1000);
-        const refreshedJobs = await discoverJobs(page);
-        if (refreshedJobs.filter(item => String(item.jobId || "").trim()).length) {
-          console.log(`Re-scanned section after direct apply: ${refreshedJobs.length} visible jobs remain.`);
-        }
         continue;
       }
       if (applicationRoute.type !== "CHATBOT") {
         const reason = `Unable to determine Naukri application route after Apply: ${applicationRoute.url || page.url()}`;
         noteHistory(history, job, "SKIPPED_UNKNOWN_ROUTE", section.name, { reason });
         saveHistory(history);
+        outcome = "SKIPPED_UNKNOWN_ROUTE";
         skippedUnknownRoute += 1;
         const restored = await navigateBackToOriginalJobUrl(page, originalJobUrl);
         if (!restored.restored) console.error(`SKIPPED_UNKNOWN_ROUTE job ${job.jobId}; return to original job URL failed: ${restored.reason}`);
         processed += 1;
         await restoreSectionUrl(page, sectionUrl);
-        await safeWait(page, 1000);
-        const refreshedJobs = await discoverJobs(page);
-        if (refreshedJobs.filter(item => String(item.jobId || "").trim()).length) {
-          console.log(`Re-scanned section after unknown route: ${refreshedJobs.length} visible jobs remain.`);
-        }
         continue;
       }
 
-      const result = await finalizeJob(page, job, history, section.name, applicationConfig, profile, false, false, originalJobUrl, browserConfig);
-      console.log(`Result: ${result.status}`);
+      const targetPage = (applicationRoute.page && applicationRoute.page !== page) ? applicationRoute.page : page;
+      const result = await finalizeJob(targetPage, job, history, section.name, applicationConfig, profile, false, false, originalJobUrl, browserConfig);
+      outcome = result.status;
       saveHistory(history);
       processed += 1;
       if (result.status === "APPLIED") applied += 1;
@@ -2778,6 +3362,7 @@ async function processSection(page, section, history, applicationConfig, profile
       else if (result.status === "SKIPPED_EXTERNAL") skippedExternal += 1;
     } catch (error) {
       console.error(`Failed processing ${job.jobId}: ${error.message}`);
+      outcome = "FAILED";
       if (!dryRun) {
         noteHistory(history, job, "FAILED", section.name, { reason: error.message });
         saveHistory(history);
@@ -2806,6 +3391,11 @@ async function processSection(page, section, history, applicationConfig, profile
           reason: error.message
         };
       }
+    } finally {
+      console.log(`[Job] Outcome: ${outcome}`);
+      if (tabManager) {
+        await tabManager.cleanupPopups();
+      }
     }
 
     await restoreSectionUrl(page, sectionUrl);
@@ -2833,7 +3423,8 @@ async function processSection(page, section, history, applicationConfig, profile
     skippedUnknownRoute,
     jobsNeedingUserInput,
     unresolvedQuestions,
-    sectionProcessed: true
+    sectionProcessed: true,
+    dailyLimitReached: applyLimitTracker.limitReached
   };
 }
 
@@ -2863,9 +3454,17 @@ async function main() {
 
   let browserContext;
   let page;
+  let tabManager;
   try {
     browserContext = await launchEdge(browserConfig);
+    const initialPages = browserContext.pages();
+    tabManager = new NaukriTabManager(browserContext, initialPages);
+
     page = await browserContext.newPage();
+    tabManager.setMainPage(page);
+
+    await tabManager.getOrCreateJobPage();
+
     await page.goto(DEFAULT_URL, { waitUntil: "domcontentloaded", timeout: browserConfig.navigationTimeoutMs || 45000 });
     await safeWait(page, 2000);
     await verifyNaukriPage(page, "Naukri home page");
@@ -2883,9 +3482,22 @@ async function main() {
     const stats = createCurrentRunStats(requestedSection);
     stats.alreadyTrackedBefore = initialTrackedCount;
 
+    const applyLimitTracker = createApplyLimitTracker(applicationConfig?.automation?.naukriStopAfterApplyRejections);
+    // --limit N counts APPLIED jobs on real runs (processed jobs in dry-run / inspect-only),
+    // with a safety cap of PROCESS_CAP_MULTIPLIER x N processed jobs.
+    const limitCountsApplied = !dryRun && !inspectOnly;
+    const processCap = limitCountsApplied && Number.isFinite(limit) ? limit * PROCESS_CAP_MULTIPLIER : Number.POSITIVE_INFINITY;
+    if (Number.isFinite(limit)) {
+      console.log(limitCountsApplied
+        ? `Limit: ${limit} applied jobs (stops after ${processCap} processed jobs at most).`
+        : `Limit: ${limit} processed jobs (${dryRun ? "dry run" : "inspect only"}).`);
+    }
     for (const section of sections) {
-      if (Number.isFinite(limit) && stats.processed >= limit) break;
-      const sectionResult = await processSection(page, section, history, applicationConfig, profile, inspectOnly, dryRun, Number.isFinite(limit) ? Math.max(limit - stats.processed, 0) : Number.POSITIVE_INFINITY, browserConfig);
+      const limitCounter = limitCountsApplied ? stats.applied : stats.processed;
+      if (Number.isFinite(limit) && limitCounter >= limit) break;
+      if (stats.processed >= processCap) break;
+      if (applyLimitTracker.limitReached) break;
+      const sectionResult = await processSection(page, section, history, applicationConfig, profile, inspectOnly, dryRun, Number.isFinite(limit) ? Math.max(limit - limitCounter, 0) : Number.POSITIVE_INFINITY, browserConfig, tabManager, applyLimitTracker, Math.max(processCap - stats.processed, 0));
       if (requestedSection && sectionResult.sectionActivationFailed) {
         throw new Error(`Could not process requested Naukri section '${requestedSection}': ${sectionResult.reason || "section context could not be established"}`);
       }
@@ -2906,12 +3518,27 @@ async function main() {
       stats.jobsNeedingUserInput += sectionResult.jobsNeedingUserInput || 0;
       stats.unresolvedQuestions += sectionResult.unresolvedQuestions || 0;
     }
+    if (limitCountsApplied && Number.isFinite(limit) && stats.applied < limit && stats.processed >= processCap) {
+      console.log(`Safety cap reached: ${stats.processed} jobs processed, ${stats.applied}/${limit} applied.`);
+    }
 
     saveHistory(history);
     stats.totalTrackedAfter = Object.keys(history.jobs || {}).length;
     console.log("\n" + formatAutomationSummary(stats));
+    if (tabManager) {
+      console.log("\n" + tabManager.formatTabSummary());
+    }
+    console.log("\n" + hybridResolver.formatSummary());
+    if (applyLimitTracker.limitReached) printDailyLimitBanner();
   } finally {
-    if (page) await page.close().catch(() => {});
+    if (tabManager) {
+      tabManager.detachListener();
+      await tabManager.cleanupPopups().catch(() => {});
+      if (tabManager.jobPage && !tabManager.jobPage.isClosed()) {
+        await tabManager.jobPage.close().catch(() => {});
+      }
+    }
+    if (page && !page.isClosed()) await page.close().catch(() => {});
     if (browserContext) await browserContext.close().catch(() => {});
   }
 }
@@ -2948,6 +3575,7 @@ module.exports = {
   filterJobsWithSelectableCheckbox,
   decideNaukriAnswerControl,
   discoverNaukriAnswerControls,
+  extractControlMetaForReview,
   findSkipQuestionControl,
   skipCurrentNaukriQuestion,
   applyNaukriNaFallback,
@@ -2968,6 +3596,8 @@ module.exports = {
   resolveNaukriChatbotMessage,
   resolveNaukriAnswer,
   resolveNaukriAnswerDetails,
+  hybridResolver,
+  HybridResolver,
   isTerminalHistoryStatus,
   isJobPermanentlyExcludedByHistory,
   saveHistory,
@@ -2975,5 +3605,7 @@ module.exports = {
   getStabilizationDelayMs,
   verifyNaukriApplicationSuccess,
   finalizeJob,
+  findJobPageApplyButton,
+  NaukriTabManager,
   main
 };

@@ -672,7 +672,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 9. Skills Table
     if (skillsTbody) {
       skillsTbody.innerHTML = '';
-      const skillsObj = config.answers?.skills || {};
+      const skillsObj = config.answers?.skills || config.answers?.experience?.technologies || {};
       for (const [skillName, years] of Object.entries(skillsObj)) {
         addSkillRow(skillName, years);
       }
@@ -836,7 +836,8 @@ document.addEventListener('DOMContentLoaded', () => {
       },
       answers: {
         experience: {
-          totalYears: Number(document.getElementById('answers-experience-totalYears')?.value || expYears)
+          totalYears: Number(document.getElementById('answers-experience-totalYears')?.value || expYears),
+          technologies: skills
         },
         contact: {
           location: document.getElementById('answers-contact-location')?.value || 'Pune',

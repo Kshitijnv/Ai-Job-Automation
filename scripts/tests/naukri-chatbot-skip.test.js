@@ -1,7 +1,9 @@
 const assert = require("assert");
 const { chromium } = require("playwright");
-const applicationConfig = require("../../config/application.json");
+const applicationConfig = JSON.parse(JSON.stringify(require("../../config/application.json")));
+Object.assign(applicationConfig.answers.experience.technologies, { React: 0, Angular: 3 });
 const reviewQueue = require("../shared/review-queue");
+const questionResolver = require("../lib/llm/question-resolver");
 const {
   applyNaukriAnswerControl,
   applyNaukriNaFallback,
@@ -18,7 +20,9 @@ const {
 
 async function main() {
   const browser = await chromium.launch({ channel: "msedge", headless: true });
+  const originalQuestionResolver = questionResolver.resolveQuestion;
   try {
+    questionResolver.resolveQuestion = async () => ({ status: "NEEDS_USER_INPUT", reason: "unknown question in test" });
     const page = await browser.newPage();
     assert.strictEqual(await resolveNaukriAnswer("How many years of experience do you have with React?", applicationConfig, {}), 0);
     assert.strictEqual(await resolveNaukriAnswer("How many years of experience do you have with Angular?", applicationConfig, {}), 3);
@@ -26,8 +30,8 @@ async function main() {
     await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">Please describe your experience with proprietary XYZ.</div><input type="text"></div>`);
     let container = page.locator(".chatbot_MessageContainer");
     let naAnswer = await applyNaukriNaFallback(container, "Please describe your experience with proprietary XYZ.");
-    assert.strictEqual(naAnswer.status, "APPLIED");
-    assert.strictEqual(await container.locator("input[type=text]").inputValue(), "NA");
+    assert.strictEqual(naAnswer.status, "NEEDS_USER_INPUT");
+    assert.strictEqual(await container.locator("input[type=text]").inputValue(), "");
 
     await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">Unknown optional question</div><select><option value="">Choose</option><option value="not-applicable">Not Applicable</option><option value="yes">Yes</option></select></div>`);
     container = page.locator(".chatbot_MessageContainer");
@@ -77,12 +81,15 @@ async function main() {
 
     await page.setContent(`<div class="chatbot_Drawer"><div class="chatbot_MessageContainer"><div class="botMsg msg">Unknown Yes or No question</div><input type="radio" name="unknown" value="Yes"><label>Yes</label><input type="radio" name="unknown" value="No"><label>No</label></div></div>`);
     const originalQueueUpdate = reviewQueue.updateFromFormResults;
+    const originalQuestionResolver = questionResolver.resolveQuestion;
     reviewQueue.updateFromFormResults = () => {};
+    questionResolver.resolveQuestion = async () => ({ status: "NEEDS_USER_INPUT", reason: "unknown question in test" });
     let unresolvedRadio;
     try {
       unresolvedRadio = await handleNaukriRecruiterChatbot(page, { jobId: "test-unknown-radio" }, {}, {});
     } finally {
       reviewQueue.updateFromFormResults = originalQueueUpdate;
+      questionResolver.resolveQuestion = originalQuestionResolver;
     }
     assert.strictEqual(unresolvedRadio.status, "NEEDS_USER_INPUT");
 
@@ -110,8 +117,8 @@ async function main() {
     container = page.locator(".chatbot_MessageContainer");
     const reactAnswer = await resolveNaukriAnswer("How many years of experience do you have with React?", applicationConfig, {});
     assert.strictEqual(reactAnswer, 0);
-    const reactControls = await discoverNaukriAnswerControls(container, { intent: "skill_experience_years" });
-    const appliedReactAnswer = await applyNaukriAnswerControl(reactControls, { intent: "skill_experience_years" }, reactAnswer);
+    const reactControls = await discoverNaukriAnswerControls(container, { status: "RESOLVED", intent: "skill_experience_years" });
+    const appliedReactAnswer = await applyNaukriAnswerControl(reactControls, { status: "RESOLVED", intent: "skill_experience_years" }, reactAnswer);
     assert.strictEqual(appliedReactAnswer.status, "APPLIED");
     assert.strictEqual(await container.locator("input[type=text]").inputValue(), "0");
 
@@ -135,13 +142,13 @@ async function main() {
     const skip = await findSkipQuestionControl(firstContext.container);
     assert.ok(skip, "The exact normalized visible Skip chip should be discovered in the active question container.");
 
-    const skipped = await skipCurrentNaukriQuestion(page, drawer, firstContext, { intent: "unknown" }, 1000);
+    const skipped = await skipCurrentNaukriQuestion(page, drawer, firstContext, { status: "RESOLVED", intent: "unknown" }, 1000);
     assert.strictEqual(skipped.status, "CURRENT_QUESTION_SKIPPED");
     assert.strictEqual(skipped.nextQuestion, "How many years of experience do you have?");
 
     const nextContext = await getLatestChatbotMessageContext(drawer);
-    const nextControls = await discoverNaukriAnswerControls(nextContext.container, { intent: "total_experience_years" });
-    const answerResult = await applyNaukriAnswerControl(nextControls, { intent: "total_experience_years" }, 3);
+    const nextControls = await discoverNaukriAnswerControls(nextContext.container, { status: "RESOLVED", intent: "total_experience_years" });
+    const answerResult = await applyNaukriAnswerControl(nextControls, { status: "RESOLVED", intent: "total_experience_years" }, 3);
     assert.strictEqual(answerResult.status, "APPLIED");
     assert.strictEqual(await nextControls.control.textContent(), "3");
 
@@ -155,7 +162,7 @@ async function main() {
     `);
     const noSkipContext = await getLatestChatbotMessageContext(drawer);
     assert.strictEqual(await findSkipQuestionControl(noSkipContext.container), null);
-    const noSkip = await skipCurrentNaukriQuestion(page, drawer, noSkipContext, { intent: "unknown" });
+    const noSkip = await skipCurrentNaukriQuestion(page, drawer, noSkipContext, { status: "RESOLVED", intent: "unknown" });
     assert.strictEqual(noSkip.status, "NEEDS_USER_INPUT");
 
     await page.setContent(`
@@ -173,14 +180,11 @@ async function main() {
       });
     });
     const naFallbackContext = await getLatestChatbotMessageContext(drawer);
-    const noSkipForText = await skipCurrentNaukriQuestion(page, drawer, naFallbackContext, { intent: "unknown" });
+    const noSkipForText = await skipCurrentNaukriQuestion(page, drawer, naFallbackContext, { status: "RESOLVED", intent: "unknown" });
     assert.strictEqual(noSkipForText.status, "NEEDS_USER_INPUT");
     const naText = await applyNaukriNaFallback(naFallbackContext.container, naFallbackContext.question);
-    assert.strictEqual(naText.status, "APPLIED");
-    assert.strictEqual(await naFallbackContext.container.locator("textarea").inputValue(), "NA");
-    const naSaved = await saveNaukriChatbotAnswerAndVerifyAdvance(page, drawer, naFallbackContext, { intent: "unknown" }, "before-na-save");
-    assert.strictEqual(naSaved.advanced, true);
-    assert.strictEqual(naSaved.nextQuestion, "How many years of experience do you have?");
+    assert.strictEqual(naText.status, "NEEDS_USER_INPUT");
+    assert.strictEqual(await naFallbackContext.container.locator("textarea").inputValue(), "");
 
     await page.setContent(`
       <div class="chatbot_Drawer">
@@ -191,10 +195,10 @@ async function main() {
       </div>
     `);
     const stalledContext = await getLatestChatbotMessageContext(drawer);
-    const failedSkip = await skipCurrentNaukriQuestion(page, drawer, stalledContext, { intent: "unknown" }, 20);
+    const failedSkip = await skipCurrentNaukriQuestion(page, drawer, stalledContext, { status: "RESOLVED", intent: "unknown" }, 20);
     assert.strictEqual(failedSkip.status, "FAILED");
 
-    assert.strictEqual(classifyNaukriChatbotMessage("Thank you for your responses."), "TERMINAL");
+    assert.strictEqual(classifyNaukriChatbotMessage("Thank you for your responses."), "COMPLETION_MESSAGE");
     assert.strictEqual(isSuccessfulChatbotCompletion({ status: "TERMINAL_ACKNOWLEDGED", answeredCount: 0, terminalAcknowledgement: true }), true);
 
     await page.setContent(`
@@ -213,11 +217,12 @@ async function main() {
     });
     const naDrawer = page.locator(".chatbot_Drawer");
     const naContext = await getLatestChatbotMessageContext(naDrawer);
-    const saveResult = await saveNaukriChatbotAnswerAndVerifyAdvance(page, naDrawer, naContext, { intent: "unknown" }, "before-save-signature");
+    const saveResult = await saveNaukriChatbotAnswerAndVerifyAdvance(page, naDrawer, naContext, { status: "RESOLVED", intent: "unknown" }, "before-save-signature");
     assert.strictEqual(saveResult.advanced, true);
     assert.strictEqual(saveResult.nextQuestion, "How many years of experience do you have?");
     console.log("Naukri chatbot skip tests passed");
   } finally {
+    questionResolver.resolveQuestion = originalQuestionResolver;
     await browser.close();
   }
 }

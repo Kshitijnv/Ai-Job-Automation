@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111418">
+<title>Naukri Remote</title>
+<style>
+  :root { color-scheme: dark; --bg:#111418; --card:#1b2027; --line:#2a313a; --text:#e6e9ee; --muted:#8b95a3;
+          --green:#2fa36b; --red:#d0453f; --amber:#d39b2a; --blue:#3b82f6; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+         padding: env(safe-area-inset-top) 12px calc(12px + env(safe-area-inset-bottom)); }
+  h1 { font-size:18px; margin:14px 0 10px; display:flex; justify-content:space-between; align-items:center; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px; margin-bottom:12px; }
+  label { display:block; color:var(--muted); font-size:13px; margin:8px 0 4px; }
+  select, input[type=number], input[type=password] { width:100%; padding:11px; font-size:16px; border-radius:8px;
+         border:1px solid var(--line); background:#0d1014; color:var(--text); }
+  .row { display:flex; gap:10px; align-items:center; }
+  .row > * { flex:1; }
+  .check { display:flex; gap:8px; align-items:center; margin-top:10px; color:var(--text); font-size:15px; }
+  .check input { width:20px; height:20px; }
+  button { border:0; border-radius:10px; padding:14px; font-size:17px; font-weight:600; color:#fff; width:100%; }
+  button:disabled { opacity:.35; }
+  .start { background:var(--green); } .stop { background:var(--red); } .ghost { background:#2a313a; font-size:14px; padding:8px 12px; width:auto; }
+  .status { display:flex; align-items:center; gap:8px; font-weight:600; }
+  .dot { width:11px; height:11px; border-radius:50%; background:var(--muted); flex:none; }
+  .running .dot { background:var(--amber); animation:pulse 1.2s infinite; }
+  .success .dot { background:var(--green); } .failed .dot, .stopped .dot { background:var(--red); }
+  @keyframes pulse { 50% { opacity:.3; } }
+  .meta { color:var(--muted); font-size:13px; margin-top:4px; }
+  #log { background:#07090b; border:1px solid var(--line); border-radius:10px; padding:8px; height:52vh; overflow:auto;
+         font:12px/1.45 ui-monospace,Consolas,monospace; white-space:pre-wrap; word-break:break-word; margin:0; }
+  .err { color:#ff8a80; } .sys { color:#7cc4ff; }
+  .saved, .runs { max-height:50vh; overflow-y:auto; margin-top:8px; border-top:1px solid var(--line); padding-right:2px; }
+  .runs div { padding:9px 0; border-bottom:1px solid var(--line); font-size:13px; }
+  .runs div:last-child { border:0; }
+  .runs a { color:#7cc4ff; }
+  .msg { color:#ff8a80; min-height:18px; font-size:14px; margin-top:6px; }
+  .hidden { display:none; }
+  .badge { background:var(--amber); color:#111; border-radius:999px; padding:1px 9px; font-size:13px; font-weight:700; margin-left:6px; }
+  .q { border-top:1px solid var(--line); padding:12px 0; }
+  .q:first-of-type { border-top:0; }
+  .q-title { font-weight:600; margin-bottom:4px; }
+  .q-meta { color:var(--muted); font-size:12px; margin-bottom:8px; }
+  .q details { color:var(--muted); font-size:12px; margin-bottom:8px; }
+  .q input[type=text], .q input[type=number] { width:100%; padding:10px; font-size:16px; border-radius:8px; border:1px solid var(--line); background:#0d1014; color:var(--text); }
+  .yn { display:flex; gap:8px; margin-bottom:6px; }
+  .yn button { background:#2a313a; padding:10px; font-size:15px; }
+  .yn button.on { background:var(--blue); }
+  .opts-grid { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:6px; }
+  .opts-grid button { width:auto; flex:1 1 auto; min-width:90px; }
+  .opts { display:flex; flex-direction:column; gap:6px; margin-bottom:8px; }
+  .opt-check { display:flex; gap:10px; align-items:center; padding:9px 12px; border:1px solid var(--line); border-radius:8px;
+               background:#0d1014; color:var(--text); font-size:15px; margin:0; cursor:pointer; }
+  .opt-check input { width:20px; height:20px; flex:none; margin:0; }
+  .opt-check.on { border-color:var(--blue); background:rgba(59,130,246,.14); }
+  .suggest { color:#9be7b5; font-size:12px; margin-top:4px; }
+  .q.skipped .q-body { opacity:.35; }
+  .collapse-btn { background:transparent; color:var(--text); padding:4px 0; font-size:15px; font-weight:400;
+                  text-align:left; display:flex; align-items:center; gap:8px; width:auto; border-radius:8px; cursor:pointer; }
+  .collapse-btn:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+  .collapse-btn .chev { color:var(--muted); font-size:12px; display:inline-block; flex:none; transition:transform .15s ease; }
+  .collapse-btn[aria-expanded="true"] .chev { transform:rotate(90deg); }
+  .pill { background:#2a313a; color:var(--muted); border-radius:999px; padding:1px 8px; font-size:12px; font-weight:600; margin-left:6px; }
+  .saved div { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; }
+  .saved div:last-child { border:0; }
+  .saved button { background:#3a2326; color:#ff8a80; font-size:12px; padding:6px 10px; width:auto; flex:none; }
+</style>
+</head>
+<body>
+
+<section id="loginView" class="hidden">
+  <h1>Naukri Remote</h1>
+  <div class="card">
+    <label for="pin">PIN</label>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="current-password">
+    <div style="height:10px"></div>
+    <button class="start" id="loginBtn">Unlock</button>
+    <div class="msg" id="loginMsg"></div>
+  </div>
+</section>
+
+<section id="mainView" class="hidden">
+  <h1><span>Naukri Remote</span><span class="meta" id="host"></span></h1>
+
+  <div class="card">
+    <div class="status" id="statusBox"><span class="dot"></span><span id="statusText">Idle</span></div>
+    <div class="meta" id="statusMeta"></div>
+  </div>
+
+  <div class="card">
+    <label for="flow">Flow</label>
+    <select id="flow"></select>
+    <div class="row">
+      <div><label for="limit">Jobs to apply (optional)</label><input id="limit" type="number" min="1" max="500" inputmode="numeric" placeholder="all"></div>
+    </div>
+    <label class="check"><input type="checkbox" id="dryRun"> Dry run (don't actually apply)</label>
+    <div style="height:12px"></div>
+    <div class="row">
+      <button class="start" id="startBtn">Start</button>
+      <button class="stop" id="stopBtn">Stop</button>
+    </div>
+    <div class="msg" id="actionMsg"></div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom:8px">
+      <strong>Live log</strong>
+      <label class="check" style="margin:0;justify-content:flex-end;font-size:13px"><input type="checkbox" id="follow" checked> Auto-scroll</label>
+    </div>
+    <pre id="log"></pre>
+  </div>
+
+  <div class="card" id="questionsCard">
+    <div class="row" style="margin-bottom:6px">
+      <strong>Questions to answer<span class="badge hidden" id="qBadge"></span></strong>
+      <button class="ghost" id="regroupBtn" style="flex:none">Regroup</button>
+    </div>
+    <div class="meta" id="qMeta"></div>
+    <div id="qList"></div>
+    <div id="qActions" class="hidden">
+      <div style="height:8px"></div>
+      <button class="start" id="sendAnswersBtn">Send answers to laptop</button>
+      <div class="meta" style="margin-top:6px">Saved into config/application.json (backup kept). Next run answers these automatically; jobs that needed input are retried.</div>
+    </div>
+    <div class="msg" id="qMsg"></div>
+    <button class="ghost" id="importQueueBtn" style="margin-top:8px">Import older unanswered questions</button>
+  </div>
+
+  <div class="card" id="savedCard">
+    <div class="row">
+      <button type="button" class="collapse-btn" id="savedToggle" aria-expanded="false" aria-controls="savedPanel">
+        <span class="chev" aria-hidden="true">▸</span>
+        <span><strong>Saved phone answers</strong><span class="pill hidden" id="savedCount"></span></span>
+      </button>
+      <button type="button" class="ghost" id="refreshSaved" style="flex:none">Refresh</button>
+    </div>
+    <div id="savedPanel" class="hidden">
+      <div class="saved" id="savedList"></div>
+    </div>
+  </div>
+
+  <div class="card" id="runsCard">
+    <div class="row">
+      <button type="button" class="collapse-btn" id="runsToggle" aria-expanded="false" aria-controls="runsPanel">
+        <span class="chev" aria-hidden="true">▸</span>
+        <span><strong>Past runs</strong><span class="pill hidden" id="runsCount"></span></span>
+      </button>
+      <button type="button" class="ghost" id="refreshRuns" style="flex:none">Refresh</button>
+    </div>
+    <div id="runsPanel" class="hidden">
+      <div class="runs" id="runs"></div>
+    </div>
+  </div>
+
+  <button class="ghost" id="logoutBtn">Lock</button>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+let nextLine = 0, currentRunId = null, pollTimer = null, wasRunning = false;
+
+async function api(path, options = {}) {
+  const res = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...options });
+  if (res.status === 401 && path !== "/api/login") { showLogin(); throw new Error("Login required."); }
+  const type = res.headers.get("Content-Type") || "";
+  const data = type.includes("json") ? await res.json() : await res.text();
+  if (!res.ok) throw new Error((data && data.error) || res.statusText);
+  return data;
+}
+
+function showLogin() {
+  clearTimeout(pollTimer);
+  $("mainView").classList.add("hidden"); $("loginView").classList.remove("hidden");
+}
+
+async function showMain() {
+  $("loginView").classList.add("hidden"); $("mainView").classList.remove("hidden");
+  setSavedExpanded(false);
+  setRunsExpanded(false);
+  const flows = await api("/api/flows");
+  const saved = localStorage.getItem("flow");
+  $("flow").innerHTML = flows.map(f => `<option value="${f.id}">${f.label}</option>`).join("");
+  if (saved) $("flow").value = saved;
+  nextLine = 0; currentRunId = null; $("log").textContent = "";
+  loadRuns(); poll(); loadQuestions(); loadSaved();
+}
+
+const esc = t => String(t ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+let qTimer = null, qData = null, qDirty = false;
+
+async function loadQuestions(force = false) {
+  clearTimeout(qTimer);
+  try {
+    const data = await api("/api/questions");
+    // Don't wipe what the user is typing unless the set of groups changed.
+    const sig = JSON.stringify(data.groups.map(g => [g.id, g.memberKeys, g.options || [], Boolean(g.multiSelect)]));
+    if (force || !qDirty || !qData || qData.sig !== sig) { qData = { ...data, sig }; renderQuestions(); qDirty = false; }
+    else qData = { ...qData, ...data, sig };
+    renderQuestionMeta();
+    if (data.grouping || data.ungrouped) qTimer = setTimeout(loadQuestions, 4000);
+  } catch (e) { $("qMeta").textContent = e.message; }
+}
+
+function renderQuestionMeta() {
+  const d = qData;
+  const n = d.groups.length;
+  $("qBadge").textContent = n; $("qBadge").classList.toggle("hidden", !n);
+  let meta = n ? `${n} question${n > 1 ? "s" : ""} (merged from ${d.totalQuestions} asked)` : "No questions waiting. 🎉";
+  if (d.grouping) meta = "Gemini is grouping the questions…";
+  else if (d.ungrouped) meta += ` · ${d.ungrouped} new, tap Regroup`;
+  if (d.groupingSource) meta += ` · grouped by ${d.groupingSource}`;
+  if (d.groupingError) meta += ` · ${d.groupingError}`;
+  $("qMeta").textContent = meta;
+  $("qActions").classList.toggle("hidden", !n);
+}
+
+function parseSuggestedChoices(suggested, options) {
+  const raw = String(suggested || "").trim();
+  if (!raw) return { matched: new Set(), custom: "" };
+  const norm = s => String(s || "").trim().toLowerCase();
+  const byNorm = new Map(options.map(opt => [norm(opt), opt]));
+  if (byNorm.has(norm(raw))) return { matched: new Set([byNorm.get(norm(raw))]), custom: "" };
+  const parts = raw.split(/\s*[,;]\s*/).map(p => byNorm.get(norm(p))).filter(Boolean);
+  if (parts.length) return { matched: new Set(parts), custom: "" };
+  return { matched: new Set(), custom: raw };
+}
+
+function renderQuestions() {
+  $("qList").innerHTML = qData.groups.map(g => {
+    const options = Array.isArray(g.options) ? g.options : [];
+    let input;
+    if (options.length && g.multiSelect) {
+      const { matched, custom } = parseSuggestedChoices(g.suggestedAnswer, options);
+      input = `<div class="q-meta">Select one or more options</div>
+        <div class="opts" data-mode="multi">
+          ${options.map(opt => {
+            const checked = matched.has(opt);
+            return `<label class="opt-check${checked ? " on" : ""}"><input type="checkbox" class="opt-box" value="${esc(opt)}"${checked ? " checked" : ""}><span>${esc(opt)}</span></label>`;
+          }).join("")}
+        </div>
+        <input type="text" class="ans" placeholder="or type a custom answer" value="${esc(custom)}">`;
+    } else if (options.length) {
+      const gridClass = g.type === "yes_no" && options.length === 2 ? "yn" : "opts-grid yn";
+      input = `<div class="q-meta">Choose an option</div>
+        <div class="${gridClass}">${options.map(opt => `<button type="button" data-v="${esc(opt)}">${esc(opt)}</button>`).join("")}</div>
+        <input type="text" class="ans" placeholder="or type an answer" value="${esc(g.suggestedAnswer)}">`;
+    } else if (g.type === "yes_no") {
+      input = `<div class="yn"><button type="button" data-v="Yes">Yes</button><button type="button" data-v="No">No</button></div>
+         <input type="text" class="ans" placeholder="or type an answer" value="${esc(g.suggestedAnswer)}">`;
+    } else {
+      input = `<input type="${g.type === "number" ? "number" : "text"}" class="ans" ${g.type === "number" ? 'inputmode="decimal" step="any"' : ""} placeholder="${g.type === "number" ? "number, e.g. 2" : "your answer"}" value="${esc(g.suggestedAnswer)}">`;
+    }
+    const jobs = g.jobs.slice(0, 5).map(j => esc(`${j.title}${j.company ? " @ " + j.company : ""}`)).join("<br>");
+    return `<div class="q" data-id="${esc(g.id)}">
+      <div class="q-body">
+        <div class="q-title">${esc(g.question)}</div>
+        <div class="q-meta">${g.jobs.length} job${g.jobs.length === 1 ? "" : "s"}${g.variants.length > 1 ? ` · ${g.variants.length} similar questions` : ""}</div>
+        <details><summary>Asked as / jobs</summary>${g.variants.map(v => "• " + esc(v)).join("<br>")}<br><br>${jobs}${g.jobs.length > 5 ? "<br>…" : ""}</details>
+        ${input}
+        ${g.suggestedAnswer ? `<div class="suggest">Suggested from your profile${g.suggestionSource ? ": " + esc(g.suggestionSource) : ""} — check it</div>` : ""}
+        ${g.note ? `<div class="q-meta">${esc(g.note)}</div>` : ""}
+      </div>
+      <label class="check" style="font-size:13px;margin-top:6px"><input type="checkbox" class="skip"> Skip (never ask again)</label>
+    </div>`;
+  }).join("");
+  $("qList").querySelectorAll(".q").forEach(el => {
+    const ans = el.querySelector(".ans");
+    const boxes = [...el.querySelectorAll(".opt-box")];
+    const sync = () => {
+      el.querySelectorAll(".yn button").forEach(b => b.classList.toggle("on", b.dataset.v.toLowerCase() === ans.value.trim().toLowerCase()));
+      boxes.forEach(cb => cb.closest(".opt-check")?.classList.toggle("on", cb.checked));
+    };
+    el.querySelectorAll(".yn button").forEach(b => b.onclick = () => { ans.value = b.dataset.v; qDirty = true; sync(); });
+    boxes.forEach(cb => cb.onchange = () => {
+      if (cb.checked) ans.value = "";
+      qDirty = true;
+      sync();
+    });
+    ans.oninput = () => {
+      if (ans.value.trim() && boxes.length) boxes.forEach(cb => { cb.checked = false; });
+      qDirty = true;
+      sync();
+    };
+    el.querySelector(".skip").onchange = e => { qDirty = true; el.classList.toggle("skipped", e.target.checked); };
+    sync();
+  });
+}
+
+$("sendAnswersBtn").onclick = async () => {
+  const answers = [], skip = [];
+  $("qList").querySelectorAll(".q").forEach(el => {
+    if (el.querySelector(".skip").checked) {
+      skip.push(el.dataset.id);
+      return;
+    }
+    const checked = [...el.querySelectorAll(".opt-box:checked")].map(cb => cb.value.trim()).filter(Boolean);
+    if (checked.length) {
+      answers.push({ groupId: el.dataset.id, answer: checked.length === 1 ? checked[0] : checked });
+      return;
+    }
+    const text = el.querySelector(".ans").value.trim();
+    if (text) answers.push({ groupId: el.dataset.id, answer: text });
+  });
+  if (!answers.length && !skip.length) { $("qMsg").textContent = "Fill at least one answer (empty ones stay for later)."; return; }
+  if (!confirm(`Save ${answers.length} answer(s)${skip.length ? ` and skip ${skip.length}` : ""} to application.json on the laptop?`)) return;
+  $("qMsg").textContent = "";
+  $("sendAnswersBtn").disabled = true;
+  try {
+    const r = await api("/api/questions/answers", { method:"POST", body: JSON.stringify({ answers, skip }) });
+    $("qMsg").style.color = "#9be7b5"; $("qMsg").textContent = `Saved ${r.saved}, skipped ${r.skipped}. Start a run to apply those jobs.`;
+    setTimeout(() => { $("qMsg").style.color = ""; }, 8000);
+    loadQuestions(true); loadSaved();
+  } catch (e) { $("qMsg").textContent = e.message; }
+  $("sendAnswersBtn").disabled = false;
+};
+$("regroupBtn").onclick = async () => { await api("/api/questions/regroup", { method:"POST" }).catch(() => {}); setTimeout(() => loadQuestions(true), 500); };
+$("importQueueBtn").onclick = async () => {
+  if (!confirm("Import older unanswered Naukri questions from output/review_queue.json? Gemini will group them.")) return;
+  $("qMeta").textContent = "Importing and grouping with Gemini… (can take a minute)";
+  try { const r = await api("/api/questions/import-queue", { method:"POST" }); $("qMsg").textContent = `${r.added} older question(s) imported.`; }
+  catch (e) { $("qMsg").textContent = e.message; }
+  loadQuestions(true);
+};
+
+function setupCollapsible(toggleId, panelId) {
+  const setExpanded = expanded => {
+    const isExpanded = Boolean(expanded);
+    $(toggleId).setAttribute("aria-expanded", String(isExpanded));
+    $(panelId).classList.toggle("hidden", !isExpanded);
+  };
+  $(toggleId).onclick = () => {
+    setExpanded($(toggleId).getAttribute("aria-expanded") !== "true");
+  };
+  return setExpanded;
+}
+const setSavedExpanded = setupCollapsible("savedToggle", "savedPanel");
+const setRunsExpanded = setupCollapsible("runsToggle", "runsPanel");
+
+async function loadSaved() {
+  try {
+    const list = await api("/api/phone-answers");
+    $("savedCount").textContent = list.length;
+    $("savedCount").classList.toggle("hidden", !list.length);
+    $("savedList").innerHTML = list.map(a => {
+      const variants = Array.isArray(a.variants) ? a.variants : [];
+      const answerText = Array.isArray(a.answer) ? a.answer.join(", ") : a.answer;
+      return `<div><span><b>${esc(answerText)}</b> — ${esc(a.question)}${variants.length > 1 ? ` <span class="meta">(+${variants.length - 1} similar)</span>` : ""}</span>
+      <button data-id="${esc(a.id)}">Delete</button></div>`;
+    }).join("") || '<div class="meta">None yet.</div>';
+    $("savedList").querySelectorAll("button").forEach(b => b.onclick = async () => {
+      if (!confirm("Delete this saved answer? The question will be asked again next time.")) return;
+      await api("/api/phone-answers/delete", { method:"POST", body: JSON.stringify({ id: b.dataset.id }) }).catch(() => {});
+      loadSaved();
+    });
+  } catch {}
+}
+$("refreshSaved").onclick = loadSaved;
+
+function fmt(iso) { return iso ? new Date(iso).toLocaleString([], { day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" }) : ""; }
+function duration(run) {
+  const ms = (run.endedAt ? new Date(run.endedAt) : new Date()) - new Date(run.startedAt);
+  const m = Math.floor(ms / 60000), s = Math.floor(ms / 1000) % 60;
+  return `${m}m ${s}s`;
+}
+
+function appendLog(lines) {
+  if (!lines.length) return;
+  const frag = document.createDocumentFragment();
+  for (const line of lines) {
+    const span = document.createElement("span");
+    if (/\] ERR /.test(line)) span.className = "err";
+    else if (/\] === /.test(line)) span.className = "sys";
+    span.textContent = line + "\n";
+    frag.appendChild(span);
+  }
+  $("log").appendChild(frag);
+  if ($("follow").checked) $("log").scrollTop = $("log").scrollHeight;
+}
+
+async function poll() {
+  clearTimeout(pollTimer);
+  try {
+    const s = await api(`/api/status?since=${nextLine}`);
+    $("host").textContent = s.host || "";
+    if (s.run && s.run.id !== currentRunId) {
+      currentRunId = s.run.id; $("log").textContent = "";
+      if (nextLine !== 0) { nextLine = 0; return poll(); }
+    }
+    appendLog(s.lines); nextLine = s.nextLine;
+    const state = s.running ? "running" : (s.run ? s.run.status : "idle");
+    $("statusBox").className = "status " + state;
+    $("statusText").textContent = s.running ? "Running" : s.run ? `Last run: ${s.run.status}` : "Idle";
+    $("statusMeta").textContent = s.run
+      ? `${s.run.label}${s.run.args.length ? " · " + s.run.args.join(" ") : ""} · started ${fmt(s.run.startedAt)} · ${duration(s.run)}${s.run.exitCode !== null ? " · exit " + s.run.exitCode : ""}`
+      : "No run yet since the server started.";
+    $("startBtn").disabled = s.running; $("stopBtn").disabled = !s.running;
+    if (!s.running && s.run && s.run.status !== "running" && $("runs").dataset.last !== s.run.id) loadRuns();
+    if (wasRunning && !s.running) setTimeout(loadQuestions, 3000);
+    wasRunning = s.running;
+    pollTimer = setTimeout(poll, s.running ? 2000 : 5000);
+  } catch (e) {
+    $("statusText").textContent = "Can't reach laptop"; $("statusBox").className = "status failed";
+    $("statusMeta").textContent = e.message + " — is Tailscale connected and the laptop awake?";
+    pollTimer = setTimeout(poll, 8000);
+  }
+}
+
+async function loadRuns() {
+  try {
+    const runs = await api("/api/runs");
+    const shown = runs.slice(0, 20);
+    $("runsCount").textContent = shown.length;
+    $("runsCount").classList.toggle("hidden", !shown.length);
+    $("runs").dataset.last = runs[0] ? runs[0].id : "";
+    $("runs").innerHTML = shown.map(r =>
+      `<div><b>${esc(r.status)}</b> · ${esc(r.flow)} ${esc(Array.isArray(r.args) ? r.args.join(" ") : "")}<br>${fmt(r.startedAt)} · ${duration(r)}${r.exitCode !== null ? " · exit " + esc(r.exitCode) : ""}
+       · <a href="/api/log?id=${encodeURIComponent(r.id)}" target="_blank">full log</a></div>`).join("") || '<div class="meta">No runs yet.</div>';
+  } catch {}
+}
+
+$("loginBtn").onclick = async () => {
+  $("loginMsg").textContent = "";
+  try { await api("/api/login", { method:"POST", body: JSON.stringify({ pin: $("pin").value }) }); $("pin").value = ""; showMain(); }
+  catch (e) { $("loginMsg").textContent = e.message; }
+};
+$("pin").addEventListener("keydown", e => { if (e.key === "Enter") $("loginBtn").click(); });
+
+$("startBtn").onclick = async () => {
+  $("actionMsg").textContent = "";
+  localStorage.setItem("flow", $("flow").value);
+  const label = $("flow").selectedOptions[0].textContent;
+  if (!confirm(`Start "${label}"${$("dryRun").checked ? " (dry run)" : ""}?`)) return;
+  $("startBtn").disabled = true;
+  try {
+    await api("/api/start", { method:"POST", body: JSON.stringify({ flow: $("flow").value, limit: $("limit").value, dryRun: $("dryRun").checked }) });
+    nextLine = 0; currentRunId = null; poll();
+  } catch (e) { $("actionMsg").textContent = e.message; $("startBtn").disabled = false; }
+};
+
+$("stopBtn").onclick = async () => {
+  if (!confirm("Stop the running automation? Edge will be closed.")) return;
+  $("actionMsg").textContent = "";
+  try { await api("/api/stop", { method:"POST" }); setTimeout(poll, 800); }
+  catch (e) { $("actionMsg").textContent = e.message; }
+};
+
+$("refreshRuns").onclick = loadRuns;
+$("logoutBtn").onclick = async () => { try { await api("/api/logout", { method:"POST" }); } catch {} showLogin(); };
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("mainView").classList.contains("hidden")) poll(); });
+
+api("/api/flows").then(showMain).catch(() => showLogin());
+</script>
+</body>
+</html>

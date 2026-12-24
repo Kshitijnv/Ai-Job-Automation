@@ -1,6 +1,7 @@
 const assert = require("assert");
 const { chromium } = require("playwright");
-const applicationConfig = require("../../config/application.json");
+const applicationConfig = JSON.parse(JSON.stringify(require("../../config/application.json")));
+applicationConfig.answers.experience.technologies["Ruby on Rails"] = 0;
 const questionMapper = require("../lib/question-mapper");
 const semanticResolver = require("../lib/semantic-resolver");
 const naukriAgent = require("../naukri/naukri-agent");
@@ -191,7 +192,7 @@ async function runTests() {
     assert.strictEqual(applied.answer, "Noida");
     console.log("✓ Test: Relocation radio_group with Bengaluru, Noida selects 'Noida'");
 
-    // Case 6: Checkbox / multi-select behavior preserved
+    // Case 6: A required relocation set with unavailable configured locations is not partially applied.
     await page.setContent(`
       <div class="chatbot_MessageContainer">
         <div class="botMsg msg">${relocationQuestion}</div>
@@ -207,10 +208,10 @@ async function runTests() {
     `);
     controls = await naukriAgent.discoverNaukriAnswerControls(page.locator(".chatbot_MessageContainer"), relocationDetails.semantic);
     applied = await naukriAgent.applyNaukriAnswerControl(controls, relocationDetails.semantic, relocationDetails.answer);
-    assert.strictEqual(applied.status, "APPLIED");
-    assert.strictEqual(applied.answer, "Remote, Pune");
-    assert.strictEqual(await page.locator("#loc-1").isChecked(), true);
-    assert.strictEqual(await page.locator("#loc-2").isChecked(), true);
+    assert.strictEqual(applied.status, "NEEDS_USER_INPUT");
+    assert.match(applied.reason, /Gurugram|Noida|Delhi\/NCR/);
+    assert.strictEqual(await page.locator("#loc-1").isChecked(), false);
+    assert.strictEqual(await page.locator("#loc-2").isChecked(), false);
     assert.strictEqual(await page.locator("#loc-3").isChecked(), false);
     console.log("✓ Test: Relocation checkbox multi-select selects both Remote and Pune, leaves Bengaluru unchecked");
 

@@ -99,6 +99,19 @@ function validateApplicationConfig(config) {
       }
     }
 
+    // Experience Technologies
+    if (answers.experience && answers.experience.technologies !== undefined) {
+      if (typeof answers.experience.technologies !== 'object' || Array.isArray(answers.experience.technologies) || answers.experience.technologies === null) {
+        errors.push('answers.experience.technologies must be a valid key-value object of { [techName]: years }.');
+      } else {
+        for (const [techName, years] of Object.entries(answers.experience.technologies)) {
+          if (years !== null && years !== undefined && (!Number.isFinite(Number(years)) || Number(years) < 0)) {
+            errors.push(`Technology "${techName}" experience must be a non-negative number.`);
+          }
+        }
+      }
+    }
+
     // Relocation locations
     if (answers.relocation && answers.relocation.locations !== undefined) {
       if (!Array.isArray(answers.relocation.locations)) {
@@ -134,9 +147,19 @@ function safeWriteApplicationConfig(updatedConfig) {
   const merged = deepMerge(existing, updatedConfig);
 
   // If skills were explicitly passed, ensure deleted skills are removed from the merged object
+  // and keep answers.experience.technologies automatically synchronized with answers.skills
   if (updatedConfig.answers && updatedConfig.answers.skills && typeof updatedConfig.answers.skills === 'object') {
     if (!merged.answers) merged.answers = {};
     merged.answers.skills = { ...updatedConfig.answers.skills };
+    if (!merged.answers.experience) merged.answers.experience = {};
+    merged.answers.experience.technologies = { ...updatedConfig.answers.skills };
+  } else if (updatedConfig.answers?.experience?.technologies && typeof updatedConfig.answers.experience.technologies === 'object') {
+    if (!merged.answers) merged.answers = {};
+    if (!merged.answers.experience) merged.answers.experience = {};
+    merged.answers.experience.technologies = { ...updatedConfig.answers.experience.technologies };
+    if (!merged.answers.skills) {
+      merged.answers.skills = { ...updatedConfig.answers.experience.technologies };
+    }
   }
 
   // If education was explicitly passed, ensure deleted education fields are removed from the merged object

@@ -25,6 +25,7 @@ function expectRange(value, options, expectedLabel, expectedIndex) {
 expectRange(3, ["less than 1 yr", "1 to 5 yrs", "More than 5 yrs"], "1 to 5 yrs", 1);
 expectRange(3, ["0 to 2 years", "3 to 5 years", "6 to 10 years", "More than 10 years"], "3 to 5 years", 1);
 expectRange(3, ["Fresher", "1-3 years", "4-6 years", "7+ years"], "1-3 years", 1);
+expectRange(2.5, ["Less than 1 year", "1–3 years", "3–5 years"], "1–3 years", 1);
 
 assert.deepStrictEqual(parseNumericRangeOption("< 1 year"), {
   min: 0,
@@ -144,6 +145,9 @@ function makeGroup(optionEntries) {
   try {
     const page = await browser.newPage();
 
+    const unverifiedInteraction = await applyNaukriAnswerControl({ type: "text_input" }, { intent: "unknown" }, "fabricated answer");
+    assert.strictEqual(unverifiedInteraction.status, "NEEDS_USER_INPUT", "Controls must reject answers without a RESOLVED safety status.");
+
     await page.setContent(`
       <article data-job-id="checkbox-job"><input type="checkbox"><h2>Selectable job</h2></article>
       <article data-job-id="empty-container-job"><div class="dspIB saveJobContainer tuple-check-box"></div><h2>External job</h2></article>
@@ -184,6 +188,61 @@ function makeGroup(optionEntries) {
 
     const inspectContainer = async (semantic = {}) => discoverNaukriAnswerControls(page.locator(".chatbot_MessageContainer"), semantic);
     await page.setContent(`
+      <div class="chatbot_MessageContainer">
+        <div class="botMsg msg">Which technologies have you worked with?</div>
+        <div class="multiselectcheckboxes">
+          <input id="skill-csharp" type="checkbox" value="C#" class="mcc__checkbox" style="display:none"><label class="mcc__label" for="skill-csharp">C#</label>
+          <input id="skill-dotnet" type="checkbox" value=".NET" class="mcc__checkbox" style="display:none" checked><label class="mcc__label" for="skill-dotnet">.NET</label>
+          <input id="skill-go" type="checkbox" value="Go" class="mcc__checkbox" style="display:none"><label class="mcc__label" for="skill-go">Go</label>
+        </div>
+      </div>
+    `);
+    let multiDiscovery = await inspectContainer({ status: "RESOLVED", intent: "frontend_skills_list" });
+    let multiResult = await applyNaukriAnswerControl(multiDiscovery, { status: "RESOLVED", intent: "frontend_skills_list" }, ["C#", ".NET"]);
+    assert.strictEqual(multiResult.status, "APPLIED", "array answers should use generic multi-select logic, not relocation matching");
+    assert.deepStrictEqual(await page.locator(".mcc__checkbox").evaluateAll(inputs => inputs.map(input => input.checked)), [true, true, false]);
+
+    await page.setContent(`
+      <div class="chatbot_MessageContainer">
+        <div class="botMsg msg">Which technologies have you worked with?</div>
+        <div class="multiselectcheckboxes">
+          <input id="known" type="checkbox" value="C#" class="mcc__checkbox" style="display:none"><label class="mcc__label" for="known">C#</label>
+          <input id="unknown" type="checkbox" value="Go" class="mcc__checkbox" style="display:none"><label class="mcc__label" for="unknown">Go</label>
+        </div>
+      </div>
+    `);
+    multiDiscovery = await inspectContainer({ status: "RESOLVED", intent: "frontend_skills_list" });
+    multiResult = await applyNaukriAnswerControl(multiDiscovery, { status: "RESOLVED", intent: "frontend_skills_list" }, ["C#", "Rust"]);
+    assert.strictEqual(multiResult.status, "NEEDS_USER_INPUT", "missing configured choices must prevent partial selection");
+    assert.deepStrictEqual(await page.locator(".mcc__checkbox").evaluateAll(inputs => inputs.map(input => input.checked)), [false, false]);
+
+    await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">Preferred locations</div><select multiple><option value="blr">Bengaluru</option><option value="pune">Pune</option><option value="goa">Goa</option></select></div>`);
+    multiDiscovery = await inspectContainer({ status: "RESOLVED", intent: "preferred_location" });
+    assert.strictEqual(multiDiscovery.type, "multi_select");
+    multiResult = await applyNaukriAnswerControl(multiDiscovery, { status: "RESOLVED", intent: "preferred_location" }, ["Bangalore", "Pune"]);
+    assert.strictEqual(multiResult.status, "APPLIED");
+    assert.deepStrictEqual(await multiDiscovery.control.locator("option:checked").evaluateAll(options => options.map(option => option.value)), ["blr", "pune"]);
+
+    await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">Which technologies?</div><button role="combobox" aria-haspopup="listbox" aria-multiselectable="true" aria-label="Technologies">Choose</button></div>`);
+    await page.locator("[role='combobox']").evaluate(button => button.addEventListener("click", () => {
+      const list = document.createElement("div");
+      list.setAttribute("role", "listbox");
+      for (const label of ["C#", "Go"]) {
+        const option = document.createElement("div");
+        option.setAttribute("role", "option");
+        option.setAttribute("aria-selected", "false");
+        option.textContent = label;
+        option.addEventListener("click", () => option.setAttribute("aria-selected", "true"));
+        list.append(option);
+      }
+      button.after(list);
+    }, { once: true }));
+    multiDiscovery = await inspectContainer({ status: "RESOLVED", intent: "frontend_skills_list" });
+    assert.strictEqual(multiDiscovery.type, "custom_multi_combobox");
+    multiResult = await applyNaukriAnswerControl(multiDiscovery, { status: "RESOLVED", intent: "frontend_skills_list" }, ["C#", "Go"]);
+    assert.strictEqual(multiResult.status, "APPLIED");
+
+    await page.setContent(`
       <div class="chatbot_Drawer">
         <div class="chatbot_MessageContainer">
           <ul class="list">
@@ -221,9 +280,9 @@ function makeGroup(optionEntries) {
     assert.ok(await page.evaluate(() => window.labelClicks >= 2), "Visible labels must be clicked before any hidden-input fallback.");
 
     await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">How many years of experience do you have?</div><div class="textArea" contenteditable="true"></div></div>`);
-    let discovery = await inspectContainer({ intent: "total_experience_years" });
+    let discovery = await inspectContainer({ status: "RESOLVED", intent: "total_experience_years" });
     assert.strictEqual(discovery.type, "contenteditable");
-    let interaction = await applyNaukriAnswerControl(discovery, { intent: "total_experience_years" }, 3);
+    let interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "total_experience_years" }, 3);
     assert.deepStrictEqual(interaction, { status: "APPLIED", controlType: "contenteditable", answer: "3" });
     assert.strictEqual(await discovery.control.textContent(), "3");
 
@@ -236,9 +295,9 @@ function makeGroup(optionEntries) {
         <label for="relocate-no">No</label>
       </div>
     `);
-    discovery = await inspectContainer({ intent: "willing_to_relocate" });
+    discovery = await inspectContainer({ status: "RESOLVED", intent: "willing_to_relocate" });
     assert.strictEqual(discovery.type, "radio_group");
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "willing_to_relocate", displayValue: "Yes" }, true);
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "willing_to_relocate", displayValue: "Yes" }, true);
     assert.strictEqual(interaction.status, "APPLIED");
     assert.strictEqual(await page.locator("#relocate-yes").isChecked(), true);
     assert.strictEqual(await page.locator("#relocate-no").isChecked(), false);
@@ -249,16 +308,16 @@ function makeGroup(optionEntries) {
         <select aria-label="Serving notice"><option value="">Select</option><option value="yes">Yes</option><option value="no">No</option></select>
       </div>
     `);
-    discovery = await inspectContainer({ intent: "serving_notice_period" });
+    discovery = await inspectContainer({ status: "RESOLVED", intent: "serving_notice_period" });
     assert.strictEqual(discovery.type, "select");
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "serving_notice_period", displayValue: "Yes" }, true);
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "serving_notice_period", displayValue: "Yes" }, true);
     assert.strictEqual(interaction.status, "APPLIED");
     assert.strictEqual(await discovery.control.inputValue(), "yes");
 
     await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">How many years of experience do you have?</div><textarea aria-label="Experience"></textarea></div>`);
-    discovery = await inspectContainer({ intent: "total_experience_years" });
+    discovery = await inspectContainer({ status: "RESOLVED", intent: "total_experience_years" });
     assert.strictEqual(discovery.type, "textarea");
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "total_experience_years" }, 3);
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "total_experience_years" }, 3);
     assert.strictEqual(interaction.status, "APPLIED");
     assert.strictEqual(await discovery.control.inputValue(), "3");
 
@@ -269,9 +328,9 @@ function makeGroup(optionEntries) {
         <button type="button">No</button>
       </div>
     `);
-    discovery = await inspectContainer({ intent: "willing_to_relocate" });
+    discovery = await inspectContainer({ status: "RESOLVED", intent: "willing_to_relocate" });
     assert.strictEqual(discovery.type, "button_options");
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "willing_to_relocate", displayValue: "Yes" }, true);
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "willing_to_relocate", displayValue: "Yes" }, true);
     assert.strictEqual(interaction.status, "APPLIED");
 
     await page.setContent(`
@@ -281,9 +340,9 @@ function makeGroup(optionEntries) {
         <div role="listbox"><div role="option" onclick="document.querySelector('[role=combobox]').setAttribute('aria-valuetext', this.textContent)">Yes</div><div role="option">No</div></div>
       </div>
     `);
-    discovery = await inspectContainer({ intent: "serving_notice_period" });
+    discovery = await inspectContainer({ status: "RESOLVED", intent: "serving_notice_period" });
     assert.strictEqual(discovery.type, "custom_combobox");
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "serving_notice_period", displayValue: "Yes" }, true);
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "serving_notice_period", displayValue: "Yes" }, true);
     assert.strictEqual(interaction.status, "APPLIED");
 
     await page.setContent(`
@@ -308,27 +367,27 @@ function makeGroup(optionEntries) {
     });
     const drawer = page.locator(".chatbot_Drawer");
     let current = await getLatestChatbotMessageContext(drawer);
-    discovery = await discoverNaukriAnswerControls(current.container, { intent: "total_experience_years" });
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "total_experience_years" }, 3);
+    discovery = await discoverNaukriAnswerControls(current.container, { status: "RESOLVED", intent: "total_experience_years" });
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "total_experience_years" }, 3);
     assert.strictEqual(interaction.status, "APPLIED");
     await current.container.locator(".sendMsg").click();
     current = await getLatestChatbotMessageContext(drawer);
     assert.strictEqual(current.question, "How many years of experience in API?");
-    discovery = await discoverNaukriAnswerControls(current.container, { intent: "skill_experience_years" });
+    discovery = await discoverNaukriAnswerControls(current.container, { status: "RESOLVED", intent: "skill_experience_years" });
     assert.strictEqual(discovery.type, "checkbox_group");
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "skill_experience_years" }, 3);
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "skill_experience_years" }, 3);
     assert.strictEqual(interaction.status, "APPLIED");
     assert.strictEqual(await current.container.locator("#range").isChecked(), true);
 
     await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">Unknown question?</div><div class="slider-control"></div></div>`);
-    discovery = await inspectContainer({ intent: "unknown" });
+    discovery = await inspectContainer({ status: "RESOLVED", intent: "unknown" });
     assert.strictEqual(discovery.type, "unsupported");
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "unknown" }, undefined);
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "unknown" }, undefined);
     assert.strictEqual(interaction.status, "NEEDS_USER_INPUT");
 
     await page.setContent(`<div class="chatbot_MessageContainer"><div class="botMsg msg">How many years of experience do you have?</div><textarea disabled></textarea></div>`);
-    discovery = await inspectContainer({ intent: "total_experience_years" });
-    interaction = await applyNaukriAnswerControl(discovery, { intent: "total_experience_years" }, 3);
+    discovery = await inspectContainer({ status: "RESOLVED", intent: "total_experience_years" });
+    interaction = await applyNaukriAnswerControl(discovery, { status: "RESOLVED", intent: "total_experience_years" }, 3);
     assert.strictEqual(interaction.status, "FAILED");
   } finally {
     await browser.close();

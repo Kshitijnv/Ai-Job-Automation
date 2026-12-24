@@ -615,11 +615,61 @@ async function hasInstahyreSecurityCheck(page) {
   return /security verification|verify your identity|unusual activity|captcha|confirm you are not a robot|cloudflare|attention required/.test(bodyText);
 }
 
+async function isCutshortLoginRequired(page) {
+  let currentUrl;
+  try {
+    currentUrl = new URL(page.url());
+  } catch {
+    return true;
+  }
+
+  if (/\/(login|signup|auth|candidate-login)(\/|$)/i.test(currentUrl.pathname)) {
+    return true;
+  }
+
+  const authInputs = await page.locator(
+    "input[type='password'], input[name='email'], input[name='password']"
+  ).evaluateAll(elements => elements.some(element => {
+    return element.getClientRects().length > 0;
+  })).catch(() => false);
+  if (authInputs) {
+    const hasNav = await page.locator("nav a[href*='/profile/'], a[href*='candidate-dashboard']").count().catch(() => 0);
+    if (!hasNav) return true;
+  }
+
+  const signInControls = await page.locator("button, a, [role='button'], input[type='submit']")
+    .evaluateAll(elements => elements
+      .filter(element => element.getClientRects().length)
+      .map(element => [
+        element.innerText,
+        element.getAttribute("aria-label"),
+        element.value
+      ].filter(Boolean).join(" ").trim().toLowerCase())).catch(() => []);
+  if (signInControls.some(label => /^(sign in|log in|login|sign up)$/.test(label))) {
+    const hasNav = await page.locator("nav a[href*='/profile/'], a[href*='candidate-dashboard']").count().catch(() => 0);
+    if (!hasNav) return true;
+  }
+
+  const bodyText = (await page.locator("body").innerText().catch(() => ""))
+    .replace(/\s+/g, " ").toLowerCase();
+  return /sign in to cutshort|log in to cutshort|welcome back to cutshort|sign up with google|login with google/.test(bodyText);
+}
+
+async function hasCutshortSecurityCheck(page) {
+  const currentUrl = page.url();
+  if (/\/checkpoint|\/challenge|\/captcha/i.test(currentUrl)) return true;
+  const bodyText = (await page.locator("body").innerText().catch(() => ""))
+    .replace(/\s+/g, " ").toLowerCase();
+  return /security verification|verify your identity|unusual activity|captcha|confirm you are not a robot|cloudflare|attention required/.test(bodyText);
+}
+
 module.exports = {
   isLinkedInLoginRequired,
   hasLinkedInSecurityCheck,
   isInstahyreLoginRequired,
   hasInstahyreSecurityCheck,
+  isCutshortLoginRequired,
+  hasCutshortSecurityCheck,
   clickEasyApplyEntry,
   launchEdge,
   loadBrowserConfig,
@@ -627,3 +677,4 @@ module.exports = {
   classifyLinkedInApply,
   extractLinkedInJobId
 };
+

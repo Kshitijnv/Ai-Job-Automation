@@ -309,9 +309,11 @@ async function fillConfiguredFields(page, applicationConfig, scopeRoot = null) {
 
 async function fillSemanticQuestions(page, sources = {}, scopeRoot = null) {
   const resolved = [];
-  const applicationConfig = sources.applicationConfig || {};
+  const context = questionResolver.getUserContext();
+  const applicationConfig = sources.applicationConfig || context.applicationConfig || {};
   const profile = sources.profile || {};
-  const resume = sources.resumeData || sources.resume || profile.resume || profile.candidate?.resume || {};
+  const rawResume = sources.resume || sources.resumeData || profile.resume || profile.candidate?.resume;
+  const resume = (typeof rawResume === "string" && rawResume.trim() ? rawResume.trim() : null) || context.resume || "";
 
   for (const frame of framesFor(page, scopeRoot)) {
     // 1. Process Radio Groups

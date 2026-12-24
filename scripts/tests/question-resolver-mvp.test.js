@@ -6,11 +6,19 @@ const questionResolver = require("../lib/llm/question-resolver");
 async function runTests() {
   console.log("Running question-resolver-mvp tests...\n");
 
+  assert.strictEqual(questionResolver.findMatchingOption("Yes", ["Yes, I can work weekends", "No"]), null,
+    "Boolean answers must not use an arbitrary yes-prefixed option.");
+  assert.strictEqual(questionResolver.findMatchingOption(3, ["1 to 3 years", "3 to 5 years"]), null,
+    "Overlapping numeric ranges must not select the first option.");
+  const incompleteMulti = questionResolver.validateAnswerAgainstControl(["Angular", "Go"], "checkbox_group", ["Angular", "Node.js"], { isPreferenceList: true });
+  assert.strictEqual(incompleteMulti.valid, false, "A multi-select answer must not partially apply when any requested choice is unavailable.");
+
   const appConfig = {
     experienceYears: 6,
     answers: {
       experience: {
-        totalYears: 6
+        totalYears: 6,
+        technologies: { Angular: 5 }
       },
       contact: {
         currentLocation: "Pune",
@@ -101,7 +109,7 @@ async function runTests() {
     console.log("✓ Test 1 Passed: Deterministic question resolved without calling Qwen.");
   }
 
-  // Test 2: Unconfigured skill experience ("Opcenter Developer") with radio options -> deterministically selects "No experience" (Qwen NOT called)
+  // Test 2: Unconfigured skill experience remains unresolved and does not invoke Qwen
   {
     qwenCallCount = 0;
     const res = await questionResolver.resolveQuestion({
@@ -119,11 +127,10 @@ async function runTests() {
       fetchImpl: mockFetch({ answer: "1-2 years", confidence: 0.98 })
     });
 
-    assert.strictEqual(res.status, "RESOLVED");
-    assert.strictEqual(res.source, "deterministic");
-    assert.strictEqual(res.answer, "No experience");
-    assert.strictEqual(qwenCallCount, 0, "Qwen must NOT be called for unconfigured skill question");
-    console.log("✓ Test 2 Passed: Unconfigured skill experience deterministically selects 'No experience'.");
+    assert.strictEqual(res.status, "NEEDS_USER_INPUT");
+    assert.strictEqual(res.answer, undefined);
+    assert.strictEqual(qwenCallCount, 0, "Qwen must NOT guess an unconfigured skill duration");
+    console.log("✓ Test 2 Passed: Unconfigured skill experience remains NEEDS_USER_INPUT.");
   }
 
   // Test 3: Supported skill (Angular) -> deterministic answer used
@@ -147,7 +154,7 @@ async function runTests() {
     console.log("✓ Test 3 Passed: Supported skill (Angular) uses deterministic answer.");
   }
 
-  // Test 4: Unsupported skill with radio options -> Qwen chooses zero-equivalent option
+  // Test 4: An LLM suggestion cannot answer an unconfigured skill question.
   {
     qwenCallCount = 0;
     const res = await questionResolver.resolveQuestion({
@@ -165,14 +172,14 @@ async function runTests() {
       fetchImpl: mockFetch({ answer: "No experience", confidence: 0.99 })
     });
 
-    assert.strictEqual(res.status, "RESOLVED");
-    assert.strictEqual(res.source, "llm");
-    assert.strictEqual(res.answer, "No experience");
+    assert.strictEqual(res.status, "NEEDS_USER_INPUT");
+    assert.strictEqual(res.source, undefined);
+    assert.strictEqual(res.answer, undefined);
     assert.strictEqual(qwenCallCount, 1);
-    console.log("✓ Test 4 Passed: Unsupported skill with radio options chooses zero-equivalent option.");
+    console.log("✓ Test 4 Passed: Unsupported skill stays unresolved despite a matching option suggestion.");
   }
 
-  // Test 5: Checkbox: Qwen returns array with all valid options -> validation succeeds
+  // Test 5: Even a valid option list from Qwen requires user verification.
   {
     qwenCallCount = 0;
     const res = await questionResolver.resolveQuestion({
@@ -192,11 +199,11 @@ async function runTests() {
       skipDeterministic: true
     });
 
-    assert.strictEqual(res.status, "RESOLVED");
-    assert.strictEqual(res.source, "llm");
-    assert.deepStrictEqual(res.answer, ["Angular", "Node.js"]);
+    assert.strictEqual(res.status, "NEEDS_USER_INPUT");
+    assert.strictEqual(res.source, undefined);
+    assert.strictEqual(res.answer, undefined);
     assert.strictEqual(qwenCallCount, 1);
-    console.log("✓ Test 5 Passed: Multi-select checkbox validation succeeds for valid options.");
+    console.log("✓ Test 5 Passed: Multi-select LLM suggestion is not applied without user verification.");
   }
 
   // Test 6: Checkbox containing an invalid option -> NEEDS_USER_INPUT
@@ -219,7 +226,7 @@ async function runTests() {
 
     assert.strictEqual(res.status, "NEEDS_USER_INPUT");
     assert.strictEqual(res.source, undefined);
-    assert.ok(res.reason.includes("GCP Certified"));
+    assert.ok(res.reason.includes("language model suggestion"));
     console.log("✓ Test 6 Passed: Checkbox with invalid option returns NEEDS_USER_INPUT.");
   }
 
@@ -242,11 +249,11 @@ async function runTests() {
     });
 
     assert.strictEqual(res.status, "NEEDS_USER_INPUT");
-    assert.ok(res.reason.includes("Doctorate / Ph.D"));
+    assert.ok(res.reason.includes("language model suggestion"));
     console.log("✓ Test 7 Passed: Radio with invalid option returns NEEDS_USER_INPUT.");
   }
 
-  // Test 8: Free-text answer -> fills text
+  // Test 8: Free-text generation cannot fill personal application answers.
   {
     qwenCallCount = 0;
     const res = await questionResolver.resolveQuestion({
@@ -261,13 +268,13 @@ async function runTests() {
       skipDeterministic: true
     });
 
-    assert.strictEqual(res.status, "RESOLVED");
-    assert.strictEqual(res.source, "llm");
-    assert.strictEqual(res.answer, "Designed a high-throughput microservices architecture with Kafka and .NET Core.");
-    console.log("✓ Test 8 Passed: Free-text textarea question resolved.");
+    assert.strictEqual(res.status, "NEEDS_USER_INPUT");
+    assert.strictEqual(res.source, undefined);
+    assert.strictEqual(res.answer, undefined);
+    console.log("✓ Test 8 Passed: Generated free-text suggestion remains unresolved.");
   }
 
-  // Test 9: Numeric answer -> numeric validation succeeds
+  // Test 9: Numeric suggestions are also not verified answers.
   {
     qwenCallCount = 0;
     const res = await questionResolver.resolveQuestion({
@@ -282,10 +289,10 @@ async function runTests() {
       skipDeterministic: true
     });
 
-    assert.strictEqual(res.status, "RESOLVED");
-    assert.strictEqual(res.source, "llm");
-    assert.strictEqual(res.answer, 4);
-    console.log("✓ Test 9 Passed: Numeric answer validation succeeds.");
+    assert.strictEqual(res.status, "NEEDS_USER_INPUT");
+    assert.strictEqual(res.source, undefined);
+    assert.strictEqual(res.answer, undefined);
+    console.log("✓ Test 9 Passed: Generated numeric suggestion remains unresolved.");
   }
 
   // Test 10: Invalid/non-JSON Qwen response -> NEEDS_USER_INPUT
@@ -361,17 +368,14 @@ async function runTests() {
       results.push(res);
     }
 
-    assert.strictEqual(results[0].status, "RESOLVED");
-    assert.strictEqual(results[0].source, "llm");
-    assert.strictEqual(results[0].answer, "Career Growth");
+    assert.strictEqual(results[0].status, "NEEDS_USER_INPUT");
+    assert.strictEqual(results[0].answer, undefined);
 
-    assert.strictEqual(results[1].status, "RESOLVED");
-    assert.strictEqual(results[1].source, "deterministic");
-    assert.strictEqual(results[1].answer, 18);
+    assert.strictEqual(results[1].status, "NEEDS_USER_INPUT");
+    assert.strictEqual(results[1].answer, undefined);
 
-    assert.strictEqual(results[2].status, "RESOLVED");
-    assert.strictEqual(results[2].source, "llm");
-    assert.strictEqual(results[2].answer, "Agile / Scrum");
+    assert.strictEqual(results[2].status, "NEEDS_USER_INPUT");
+    assert.strictEqual(results[2].answer, undefined);
 
     // Exactly 2 Qwen calls for the 2 non-deterministic questions, sequentially!
     assert.strictEqual(qwenCallCount, 2, "Exactly 2 individual Qwen calls must be made for 2 unresolved questions");

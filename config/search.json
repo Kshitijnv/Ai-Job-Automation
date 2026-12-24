@@ -1,8 +1,9 @@
 {
   "version": "1.0",
 
-  "days": 14,
+  "days": 7,
   "limit": 50,
+  "experienceYears": 3,
 
   "locations": [
     "Delhi, India",
@@ -12,6 +13,8 @@
   ],
 
   "roles": [
+    "Software Engineer",
+    "Software Developer",
     ".NET Full Stack Developer",
     ".NET Developer",
     "Full Stack Developer"

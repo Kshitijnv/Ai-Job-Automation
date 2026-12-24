@@ -1,0 +1,125 @@
+[
+  {
+    "id": "20261221-003117-naukri-apply",
+    "flow": "naukri-apply",
+    "label": "Naukri – Apply from profile recommendations",
+    "args": [
+      "--limit",
+      "20"
+    ],
+    "startedAt": "2026-12-20T19:01:17.554Z",
+    "endedAt": "2026-12-20T19:03:11.986Z",
+    "status": "stopped",
+    "exitCode": 1,
+    "stoppedByUser": true,
+    "pid": 11064
+  },
+  {
+    "id": "20261221-003701-naukri-apply",
+    "flow": "naukri-apply",
+    "label": "Naukri – Apply from profile recommendations",
+    "args": [
+      "--limit",
+      "20"
+    ],
+    "startedAt": "2026-12-20T19:07:01.185Z",
+    "endedAt": "2026-12-20T19:10:40.780Z",
+    "status": "success",
+    "exitCode": 0,
+    "stoppedByUser": false,
+    "pid": 24048
+  },
+  {
+    "id": "20261221-130047-naukri-apply",
+    "flow": "naukri-apply",
+    "label": "Naukri – Apply from profile recommendations",
+    "args": [
+      "--limit",
+      "20"
+    ],
+    "startedAt": "2026-12-21T07:30:47.546Z",
+    "endedAt": "2026-12-21T07:34:05.616Z",
+    "status": "success",
+    "exitCode": 0,
+    "stoppedByUser": false,
+    "pid": 22088
+  },
+  {
+    "id": "20261221-203157-naukri-apply",
+    "flow": "naukri-apply",
+    "label": "Naukri – Apply from profile recommendations",
+    "args": [
+      "--limit",
+      "50"
+    ],
+    "startedAt": "2026-12-21T15:01:57.826Z",
+    "endedAt": "2026-12-21T15:10:56.997Z",
+    "status": "success",
+    "exitCode": 0,
+    "stoppedByUser": false,
+    "pid": 8864
+  },
+  {
+    "id": "20261222-100704-naukri-search",
+    "flow": "naukri-search",
+    "label": "Naukri – Search & Apply (config/naukri-search.json)",
+    "args": [
+      "--limit",
+      "20"
+    ],
+    "startedAt": "2026-12-22T04:37:04.416Z",
+    "endedAt": "2026-12-22T04:39:10.029Z",
+    "status": "success",
+    "exitCode": 0,
+    "stoppedByUser": false,
+    "pid": 11152
+  },
+  {
+    "id": "20261222-231621-naukri-apply",
+    "flow": "naukri-apply",
+    "label": "Naukri – Apply from profile recommendations",
+    "args": [
+      "--limit",
+      "30"
+    ],
+    "startedAt": "2026-12-22T17:46:21.137Z",
+    "endedAt": "2026-12-22T17:55:34.784Z",
+    "status": "success",
+    "exitCode": 0,
+    "stoppedByUser": false,
+    "pid": 8396,
+    "newQuestions": 21
+  },
+  {
+    "id": "20261223-141754-naukri-search",
+    "flow": "naukri-search",
+    "label": "Naukri – Search & Apply (config/naukri-search.json)",
+    "args": [
+      "--limit",
+      "10"
+    ],
+    "startedAt": "2026-12-23T08:47:54.833Z",
+    "endedAt": "2026-12-23T08:50:43.887Z",
+    "status": "success",
+    "exitCode": 0,
+    "stoppedByUser": false,
+    "pid": 24824,
+    "newQuestions": 1
+  },
+  {
+    "id": "20261223-190344-naukri-apply",
+    "flow": "naukri-apply",
+    "label": "Naukri – Apply from profile recommendations",
+    "args": [
+      "--limit",
+      "15"
+    ],
+    "startedAt": "2026-12-23T13:33:44.222Z",
+    "endedAt": "2026-12-23T13:38:16.840Z",
+    "status": "success",
+    "exitCode": 0,
+    "stoppedByUser": false,
+    "pid": 13564,
+    "newQuestions": 6
+  }
+]

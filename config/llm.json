@@ -1,9 +1,25 @@
 {
   "enabled": true,
   "provider": "ollama",
+  "providerOrder": "gemini,openai,qwen",
+  "fallbackEnabled": true,
+  "timeoutMs": 15000,
+  "maxAttemptsPerProvider": 1,
+  "gemini": {
+    "model": "gemini-2.5-flash"
+  },
+  "openai": {
+    "model": "gpt-4o-mini"
+  },
+  "qwen": {
+    "provider": "ollama",
+    "baseUrl": "http://localhost:11434",
+    "model": "qwen3:4b",
+    "temperature": 0,
+    "confidenceThreshold": 0.85
+  },
   "baseUrl": "http://localhost:11434",
   "model": "qwen3:4b",
-  "timeoutMs": 60000,
   "temperature": 0,
   "confidenceThreshold": 0.85
 }

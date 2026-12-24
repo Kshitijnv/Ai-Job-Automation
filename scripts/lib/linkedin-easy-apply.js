@@ -2,6 +2,7 @@ const fs = require("fs");
 const formMapper = require("./form-mapper");
 const uploader = require("./uploader");
 const { hasLinkedInSecurityCheck, isLinkedInLoginRequired } = require("./browser");
+const { recoverValidationErrors } = require("./validation-recovery");
 
 const MAX_STEPS = 10;
 const DIALOG_WAIT_MS = 3000;
@@ -612,7 +613,7 @@ async function automate(page, job, candidate, profile, applicationConfig, option
     result.knownFieldsFilled.push(...await formMapper.fillKnownFields(page, profile, dialog, { skipExperience: true }));
     result.configuredFieldsFilled.push(...await formMapper.fillConfiguredFields(page, applicationConfig, dialog));
     result.semanticQuestionsResolved.push(...await formMapper.fillSemanticQuestions(page, {
-      applicationConfig, profile, job, resumeData: profile.resume || profile.candidate?.resume || {},
+      applicationConfig, profile, job, resume: typeof profile.resume === "string" ? profile.resume : undefined,
       experienceYearsRule: true
     }, dialog));
 
@@ -628,6 +629,18 @@ async function automate(page, job, candidate, profile, applicationConfig, option
           result.missingQuestions.push({ label: "Resume upload", type: "file", reason: uploaded.reason || "Resume upload could not be verified." });
         }
       }
+    }
+
+    // Attempt to recover any validation errors before collecting missing required fields.
+    // This runs only when there are [aria-invalid="true"] fields — typically a no-op on
+    // correctly-formatted answers, so it adds negligible latency to the happy path.
+    const recoveryResult = await recoverValidationErrors(page, dialog, {
+      applicationConfig,
+      maxAttempts: options.validationRecoveryMaxAttempts
+    }).catch(() => null);
+    if (recoveryResult) {
+      if (!result.validationRecovery) result.validationRecovery = [];
+      result.validationRecovery.push(...recoveryResult.corrections);
     }
 
     const resolved = result.semanticQuestionsResolved;

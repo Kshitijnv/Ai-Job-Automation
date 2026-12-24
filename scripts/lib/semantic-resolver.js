@@ -52,7 +52,7 @@ async function requestClassification(question, {
   const controller = new AbortController();
   const timeoutMs = Math.max(1, Number(config.timeoutMs) || DEFAULT_CONFIG.timeoutMs);
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  const skills = Object.keys(applicationConfig.answers?.skills || {});
+  const technologies = Object.keys(applicationConfig.answers?.experience?.technologies || {});
   const endpoint = `${String(config.baseUrl || DEFAULT_CONFIG.baseUrl).replace(/\/+$/, "")}/api/chat`;
   const systemPrompt = [
     "Classify the semantic intent of a job-application question.",
@@ -61,11 +61,12 @@ async function requestClassification(question, {
     "If the question names a specific technology or skill while asking for years of experience, intent MUST be skill_experience_years and skill MUST be that configured canonical skill.",
     "Use total_experience_years only when no specific technology or skill is named; then skill MUST be null.",
     "Examples: '.Net Fullstack' => skill_experience_years with skill '.NET'; 'React Full Stack' => skill_experience_years with skill 'React'; 'Angular Full Stack' => skill_experience_years with skill 'Angular'; 'Ror' => skill_experience_years with skill 'Ruby on Rails'.",
-    "For skill_experience_years, choose one exact canonical skill from the supplied configuredSkills list, or unknown if none clearly matches.",
-    "Normalize variants such as .Net Fullstack to the configured canonical skill .NET; Ror, RoR, Ruby Rails, Ruby/Rails to Ruby on Rails.",
+    "For skill_experience_years, choose one exact canonical technology from the supplied configuredTechnologies list, or unknown if none clearly matches.",
+    "Only classify a listed technology when its technology-specific experience is configured; never use skills/proficiency ratings or total experience as a substitute.",
+    "Normalize only approved aliases such as dotnet to .NET, C Sharp to C#, Angular Framework to Angular, and ASP.NET Core Web API to ASP.NET Core.",
     "For general experience or non-skill intents, set skill to null.",
     "Never provide an answer value, personal fact, answer path, or intent outside the allowlist.",
-    `configuredSkills: ${JSON.stringify(skills)}`
+    `configuredTechnologies: ${JSON.stringify(technologies)}`
   ].join("\n");
 
   try {
@@ -124,13 +125,16 @@ function configuredAnswer(applicationConfig, intent, skill) {
     }
     case "skill_experience_years": {
       if (typeof skill !== "string" || !skill.trim()) return null;
-      const key = Object.keys(answers.skills || {}).find(candidate =>
-        questionMapper.normalizedSkillName(candidate) === questionMapper.normalizedSkillName(skill)
+      const technologyMap = answers.experience?.technologies || {};
+      const key = Object.keys(technologyMap).find(candidate =>
+        questionMapper.normalizedTechnologyExperienceName(candidate) === questionMapper.normalizedTechnologyExperienceName(skill)
       );
       if (!key) return null;
-      const value = answers.skills[key];
+      const value = technologyMap[key];
       if (value === undefined || value === null || value === "") return null;
-      return { answerSource: `answers.skills[${JSON.stringify(key)}]`, answer: value, skill: key };
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric) || numeric < 0) return null;
+      return { answerSource: `answers.experience.technologies[${JSON.stringify(key)}]`, answer: numeric, skill: key };
     }
     case "notice_period_days":
       return notice.days === undefined || notice.days === null || notice.days === ""
@@ -192,6 +196,12 @@ async function resolveSemanticAnswer(question, sources = {}, options = {}) {
     return deterministic;
   }
 
+  if ((deterministic.canonicalizationStatus === "AMBIGUOUS" && deterministic.canonicalCategory !== "TECHNOLOGY_EXPERIENCE")
+      || deterministic.intent === "compound_skill_experience"
+      || (deterministic.canonicalCategory && deterministic.canonicalCategory !== "TECHNOLOGY_EXPERIENCE")) {
+    return deterministic;
+  }
+
   if (questionMapper.sensitiveField(question) || !isSemanticFallbackCandidate(question)) return deterministic;
   const config = options.config || sources.llmConfig || loadConfig();
   if (!config.enabled || config.provider !== "ollama") return deterministic;
@@ -209,6 +219,9 @@ async function resolveSemanticAnswer(question, sources = {}, options = {}) {
     console.log(`LLM skill: ${String(classification.skill || "none")}`);
     console.log(`LLM confidence: ${String(classification.confidence)}`);
     const threshold = Number(config.confidenceThreshold) || DEFAULT_CONFIG.confidenceThreshold;
+    const questionType = questionMapper.experienceQuestion(question);
+    if ((questionType?.type === "skill" && classification.intent === "total_experience_years")
+        || (questionType?.type === "general" && classification.intent === "skill_experience_years")) return deterministic;
     const resolved = mapClassification(classification, sources.applicationConfig || {}, threshold);
     if (!resolved) return deterministic;
     console.log(`Canonical source: ${resolved.answerSource}`);
@@ -248,10 +261,12 @@ async function checkOllama(options = {}) {
     applicationConfig: options.applicationConfig || {}
   });
   const result = mapClassification(classification, options.applicationConfig || {}, Number(config.confidenceThreshold) || DEFAULT_CONFIG.confidenceThreshold);
-  if (!result || result.answer !== 3 || result.entities?.skill !== ".NET") {
+  if (classification.intent !== "skill_experience_years"
+      || questionMapper.normalizedTechnologyExperienceName(classification.skill || "") !== questionMapper.normalizedTechnologyExperienceName(".NET")
+      || classification.confidence < (Number(config.confidenceThreshold) || DEFAULT_CONFIG.confidenceThreshold)) {
     throw new Error(`Ollama probe was not accepted (intent=${classification.intent}, skill=${String(classification.skill)}, confidence=${classification.confidence}).`);
   }
-  return { reachable: true, model: config.model, availableModels: models, question, classification, answer: result.answer };
+  return { reachable: true, model: config.model, availableModels: models, question, classification, answer: result?.answer };
 }
 
 module.exports = {
